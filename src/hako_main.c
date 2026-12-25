@@ -424,32 +424,32 @@ static int hako_refresh_pwm(struct hako_data *data)
 }
 
 /*
- * Build and send a U: or F: command with the given row values (0-255 each)
- * under xfer_lock. Caller must hold the lock. FW 2.2's `100 - row` inversion
- * applies only to U: (per HakoFoundry's update_fan_speed; set_fan_speed sends
- * raw). Drain any optional echo with a short timeout; the response format is
- * undocumented and we don't validate it.
+ * Send a U: (live) or F: (EEPROM) command with one 0-255 value per row. The
+ * board confirms each with a line of text; without one, the fans may not have
+ * received it. Sending it again is harmless, so try twice before giving up.
+ *
+ * FW 2.2 wants 100 - x for U: but not for F:.
  */
-static int hako_send_pwm_cmd_locked(struct hako_data *data, char cmd_letter,
-				    const long row[HAKO_NUM_CHAN])
+static int hako_send_pwm(struct hako_data *data, char op,
+			 const long row[HAKO_NUM_CHAN])
 {
-	char cmd[40];
 	int pct[HAKO_NUM_CHAN];
+	char cmd[24];
 	int i, ret;
 
-	for (i = 0; i < HAKO_NUM_CHAN; i++)
+	for (i = 0; i < HAKO_NUM_CHAN; i++) {
 		pct[i] = DIV_ROUND_CLOSEST((int)row[i] * 100, 255);
-
-	if (cmd_letter == 'U' && (data->fw_quirks & HAKO_Q_FW22_U_INVERT))
-		for (i = 0; i < HAKO_NUM_CHAN; i++)
+		if (op == 'U' && (data->fw_quirks & HAKO_Q_FW22_U_INVERT))
 			pct[i] = 100 - pct[i];
+	}
 
 	/* wire order is row2,row3,row1 */
-	scnprintf(cmd, sizeof(cmd), "%c:%d,%d,%d\n",
-		  cmd_letter, pct[1], pct[2], pct[0]);
+	scnprintf(cmd, sizeof(cmd), "%c:%d,%d,%d\n", op, pct[1], pct[2], pct[0]);
 
 	ret = hako_transact(data, cmd);
-	return (ret == -ETIMEDOUT) ? 0 : ret;
+	if (ret == -ETIMEDOUT)
+		ret = hako_transact(data, cmd);
+	return ret;
 }
 
 /*
@@ -479,7 +479,7 @@ static int hako_set_pwm(struct hako_data *data, int channel, long val)
 		row[i] = data->pwm_cache.val[i];
 	row[channel] = val;
 
-	ret = hako_send_pwm_cmd_locked(data, 'U', row);
+	ret = hako_send_pwm(data, 'U', row);
 	if (ret)
 		goto out;
 
@@ -495,12 +495,9 @@ out:
 /*
  * Write the EEPROM-stored boot-time PWM via F:.
  *
- * The board's F: command writes EEPROM AND side-effects the live PWM (fan
- * jumps to the new default value immediately). To preserve the "writing a
- * default doesn't disturb the running fan" sysfs contract, we snapshot the
- * live PWM before F:, then replay it via U: afterward. The fan briefly dips
- * during the F:->U: window (~300ms typical); that's the cost of clean
- * separation between default_pwm[N] and pwm[N] semantics.
+ * F: also changes the live PWM, so send U: straight after to put the running
+ * speeds back, even if F: failed: it may still have reached the board. The two
+ * are about 1 ms apart.
  *
  * The OTHER rows of the F: command come from a fresh P: query (current
  * EEPROM), not the live cache, so a single-channel default_pwm write doesn't
@@ -510,7 +507,7 @@ static int hako_set_default_pwm(struct hako_data *data, int channel, long val)
 {
 	long eeprom[HAKO_NUM_CHAN];
 	long live[HAKO_NUM_CHAN];
-	int i, ret;
+	int i, ret, restore;
 
 	if (val < 0 || val > 255)
 		return -EINVAL;
@@ -528,12 +525,10 @@ static int hako_set_default_pwm(struct hako_data *data, int channel, long val)
 		goto out;
 	eeprom[channel] = val;
 
-	ret = hako_send_pwm_cmd_locked(data, 'F', eeprom);
-	if (ret)
-		goto out;
-
-	/* F: side-effected the live PWM; restore via U: with the snapshot. */
-	ret = hako_send_pwm_cmd_locked(data, 'U', live);
+	ret = hako_send_pwm(data, 'F', eeprom);
+	restore = hako_send_pwm(data, 'U', live);
+	if (!ret)
+		ret = restore;
 
 out:
 	mutex_unlock(&data->xfer_lock);
@@ -1120,7 +1115,7 @@ static void hako_disconnect(struct usb_interface *intf)
 	 */
 	mutex_lock(&data->xfer_lock);
 	if (hako_query_eeprom_pwm_locked(data, defaults) == 0)
-		hako_send_pwm_cmd_locked(data, 'U', defaults);
+		hako_send_pwm(data, 'U', defaults);
 	mutex_unlock(&data->xfer_lock);
 
 	/* Deassert DTR/RTS so cdc-acm's next bind sees a clean transition. */
