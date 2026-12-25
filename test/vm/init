@@ -1,0 +1,163 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# First process in the test VM: tests the driver against a simulated board.
+
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /run && mount -t tmpfs run /run
+echo 7 > /proc/sys/kernel/printk
+part=$(sed 's/.*part=\([12]\).*/\1/' /proc/cmdline)
+
+failed=0
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; failed=$((failed + 1)); }
+check() { what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
+is() { [ "$2" = "$3" ] && pass "$1" || fail "$1: got '$2', want '$3'"; }
+fake() { echo "$*" > /run/fake; sleep 0.1; }
+ms() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+live() { cut -d' ' -f2-4 /run/fake.pwm; }
+eeprom() { cut -d' ' -f6-8 /run/fake.pwm; }
+count() { grep -c "$1" /run/fake.log; }
+
+finish() {
+    if dmesg | grep -E 'WARNING:|BUG:|Oops|Call trace'; then fail "kernel log"; else pass "kernel log is clean"; fi
+    echo "RESULT $failed failed"
+    poweroff -f
+}
+
+plug_in() {
+    fakeboard "$@" || { fail "simulated board"; finish; }
+    for i in $(seq 50); do
+        I=$(cd /sys/bus/usb/drivers/cdc_acm && ls -d *:1.1 2>/dev/null) && return
+        sleep 0.2
+    done
+    fail "cdc_acm did not take the device"; finish
+}
+
+for m in $(cat /modules); do insmod "/lib/$m" || fail "insmod $m"; done
+
+if [ $part = 1 ]; then
+echo "--- a real Leonardo goes back to cdc_acm"
+plug_in leonardo
+# without udev, do what the rule does; the second run is the rebind's event
+hako-powerboard-bind "$I" 2>/dev/null
+check "the driver looked at it" [ -e /run/hako-powerboard/* ]
+check "cdc_acm has the control interface" [ -e "/sys/bus/usb/drivers/cdc_acm/${I%.1}.0" ]
+check "cdc_acm has the data interface" [ -e "/sys/bus/usb/drivers/cdc_acm/$I" ]
+hako-powerboard-bind "$I" 2>/dev/null
+check "and keeps it" [ -e "/sys/bus/usb/drivers/cdc_acm/$I" ]
+killall fakeboard; sleep 2
+fi
+
+plug_in
+hako-powerboard-bind "$I"
+D=/sys/bus/usb/devices/$I
+H=$(ls -d "$D"/hwmon/hwmon*) || { fail "driver did not bind"; finish; }
+
+if [ $part = 1 ]; then
+echo "--- first readings"
+is "starts at the defaults" "$(live)" "$(eeprom)"
+is "fan1" "$(cat $H/fan1_input)" 1200
+is "fan3" "$(cat $H/fan3_input)" 180
+is "power3" "$(cat $H/power3_input)" 19583896
+is "power1 (negative raw)" "$(cat $H/power1_input)" 0
+is "pwm1" "$(cat $H/pwm1)" 127
+is "metadata" "$(cat $D/hardware_revision $D/firmware_version $D/location $D/jumper_mode | tr '\n' ' ')" "2.5 2.5 1 1 "
+
+echo "--- reads do not wait for the board"
+slowest=0
+for i in $(seq 40); do
+    t=$(ms); cat $H/fan1_input > /dev/null; t=$(($(ms) - t))
+    [ $t -gt $slowest ] && slowest=$t
+    sleep 0.1
+done
+check "slowest fan read: $slowest ms" [ $slowest -lt 200 ]
+
+echo "--- fan speeds"
+echo 255 > $H/pwm1
+is "sets row 1 only" "$(live)" "0 50 100"
+is "leaves the defaults alone" "$(eeprom)" "0 50 50"
+echo 256 > $H/pwm1 2>/dev/null && fail "accepted 256" || pass "refuses 256"
+fake drop U 1
+check "a lost command is sent again" sh -c "echo 51 > $H/pwm1"
+is "and arrives" "$(live)" "0 50 20"
+fake drop U 2
+sh -c "echo 204 > $H/pwm1" 2>/dev/null && fail "reported success for a command the board never got" || pass "a command that never arrives is an error"
+is "and pwm1 still shows the real speed" "$(cat $H/pwm1)" 51
+
+echo "--- defaults"
+echo 204 > $D/default_pwm1
+is "stored" "$(eeprom)" "0 50 80"
+is "without changing the live speeds" "$(live)" "0 50 20"
+n=$(count ' F:'); echo 204 > $D/default_pwm1
+is "an unchanged value is not written again" "$(count ' F:')" "$n"
+
+echo "--- a late reply is not mistaken for another"
+fake late W 2500
+wrong=0
+for i in $(seq 60); do
+    v="$(cat $H/fan1_input 2>/dev/null) $(cat $H/fan3_input 2>/dev/null) $(cat $H/power3_input 2>/dev/null)"
+    [ "$v" = "1200 180 19583896" ] || { wrong=$((wrong + 1)); last=$v; }
+    sleep 0.15
+done
+is "wrong readings (last: $last)" "$wrong" 0
+
+echo "--- USB receive errors"
+fake tach 50; fake rxerr 71 5
+sleep 6
+is "recovers" "$(cat $H/fan1_input 2>&1)" 1500
+gap=$(awk '/rx-error/ { if (p && (!m || $1 - p < m)) m = $1 - p; p = $1 } END { print m + 0 }' /run/fake.log)
+check "retries without spinning ($gap ms apart)" [ "$gap" -ge 50 ]
+fake tach 60; fake halt
+sleep 6
+is "recovers from a stall" "$(cat $H/fan1_input 2>&1)" 1800
+
+finish
+fi
+
+echo 51 > $H/pwm1
+echo 204 > $D/default_pwm1
+
+echo "--- fan switch"
+fake switch 0; sleep 3
+is "jumper_mode follows it" "$(cat $D/jumper_mode)" 0
+fake switch 1
+
+echo "--- a board that stops answering"
+fake drop T 99; sleep 12
+cat $H/fan1_input > /dev/null 2>&1 && fail "still shows an old reading" || pass "is an error, not an old reading"
+check "fans can still be set" sh -c "echo 102 > $H/pwm1"
+fake drop T 0; sleep 6
+is "and it comes back" "$(cat $H/fan1_input 2>&1)" 1200
+
+echo "--- unloading and unplugging"
+rmmod hako_powerboard
+is "unloading leaves the defaults" "$(live)" "0 50 80"
+insmod /lib/hako_powerboard.ko; sleep 3
+check "loads again" [ -e "/sys/bus/usb/drivers/hako_powerboard/$I" ]
+killall fakeboard; sleep 4
+check "unplugging removes it" [ ! -e "/sys/bus/usb/drivers/hako_powerboard/$I" ]
+
+echo "--- sleep"
+rmmod hako_powerboard
+insmod /lib/hako_sleep.ko
+plug_in
+hako-powerboard-bind "$I"
+D=/sys/bus/usb/devices/$I; U=${D%:*}; H=$(ls -d "$D"/hwmon/hwmon*)
+echo 51 > $H/pwm1
+echo 0 > $U/power/autosuspend_delay_ms
+echo auto > $U/power/control; sleep 3
+is "the board is asleep" "$(cat $U/power/runtime_status)" suspended
+n=$(count ' [TWJ]:'); sleep 3
+is "nothing is sent meanwhile" "$(count ' [TWJ]:')" "$n"
+n=$(count ' U:'); echo on > $U/power/control; sleep 3
+is "speeds are sent again after waking" "$(count ' U:')" $((n + 1))
+is "and are the ones from before" "$(live)" "0 50 20"
+echo 128 > $H/pwm3
+is "setting another row keeps them" "$(live)" "0 50 20"
+fake tach 70; sleep 4
+is "readings continue" "$(cat $H/fan1_input 2>&1)" 2100
+finish
