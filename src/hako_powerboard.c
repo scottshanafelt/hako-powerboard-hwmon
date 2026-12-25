@@ -19,6 +19,7 @@
 #include <linux/hwmon.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -616,9 +617,9 @@ static const struct hako_power_cal *hako_get_linear_cal(u8 hw_major, u8 hw_minor
 /*
  * HW 2.2 / 2.3 multivariate regression. Per-shunt coefficients are
  * Foundry's float values * 12 V * 1e12, so each c[j] * features[j] yields
- * a contribution to power in picowatts. Verified against Foundry's
- * _calculate_wattage_22 on a battery of test vectors — output matches
- * exactly across raw inputs from -100 to 3000.
+ * a contribution to power in picowatts. Output matches Foundry's
+ * _calculate_wattage_22 across the full load range, except that negative
+ * results are clamped to 0 (Foundry's offsets can yield -1 to -3 W).
  */
 struct hako_mv22_row {
 	s64 c[11];
@@ -672,7 +673,9 @@ static const struct hako_mv22_off_entry hako_mv22_off_s3[] = {
 static const struct hako_mv22_off_entry hako_mv22_off_s4[] = {
 	{ 12, { 0, 0, 0, 1 } }, { 24, { 0, 0, 0, 1 } }, { 36, { 0, 0, 0, 1 } },
 	{ 48, { 0, 0, 0, 1 } }, { 60, { 0, 0, 0, 1 } }, { 72, { 0, 0, 0, 1 } },
-	{ 84, { 0, 0, 0, 1 } }, { 96, { 0, 0, 0, 1 } },
+	{ 84, { 0, 0, 0, 1 } }, { 96, { 0, 0, 0, 1 } }, { 108, { 0, 0, 0, 1 } },
+	{ 120, { 0, 0, 0, 1 } }, { 132, { 0, 0, 0, 1 } }, { 144, { 0, 0, 0, 1 } },
+	{ 156, { 0, 0, 0, 1 } }, { 168, { 0, 0, 0, 1 } },
 	{ 0, { 0, 0, 0, 0 } },
 };
 
@@ -680,6 +683,21 @@ static const struct hako_mv22_off_entry * const
 hako_mv22_off_tables[HAKO_POWER_NUM_CHAN] = {
 	hako_mv22_off_s1, hako_mv22_off_s2, hako_mv22_off_s3, hako_mv22_off_s4,
 };
+
+/*
+ * Divide, rounding to nearest with ties to even. Foundry rounds with numpy and
+ * Python round(), which both do this; rounding ties up instead picks the wrong
+ * offset row at the midpoint between two 12 W steps. d must be even.
+ */
+static u64 hako_div_round_even(u64 n, u64 d)
+{
+	u64 rem;
+	u64 q = div64_u64_rem(n, d, &rem);
+
+	if (rem > d / 2 || (rem == d / 2 && (q & 1)))
+		q++;
+	return q;
+}
 
 static void hako_calc_mv22_w(const long raw[HAKO_POWER_NUM_CHAN],
 			     int wattages[HAKO_POWER_NUM_CHAN])
@@ -712,8 +730,8 @@ static void hako_calc_mv22_w(const long raw[HAKO_POWER_NUM_CHAN],
 		if (sum <= 0)
 			wattages[i] = 0;
 		else
-			wattages[i] = (int)div64_u64((u64)sum + 500000000000ULL,
-						     1000000000000ULL);
+			wattages[i] = (int)hako_div_round_even(sum,
+							       1000000000000ULL);
 	}
 
 	/* find argmax */
@@ -727,7 +745,7 @@ static void hako_calc_mv22_w(const long raw[HAKO_POWER_NUM_CHAN],
 	}
 
 	/* round to nearest multiple of 12 */
-	expected_w = ((active_w + 6) / 12) * 12;
+	expected_w = (int)hako_div_round_even(active_w, 12) * 12;
 
 	/* lookup and apply manual offsets */
 	table = hako_mv22_off_tables[active_idx];
@@ -1439,4 +1457,4 @@ module_usb_driver(hako_driver);
 MODULE_AUTHOR("Scott Shanafelt <sgshanaf@gmail.com>");
 MODULE_DESCRIPTION("hwmon driver for HakoForge Hako-Core Powerboard");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("0.3.0");
+MODULE_VERSION("0.3.1");

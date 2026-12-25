@@ -3,6 +3,24 @@
 All notable changes to the `hako-powerboard` driver, tracked in
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) form.
 
+## [0.3.1] — Unreleased
+
+Power calibration fixes for HW 2.2 / 2.3 boards. Readings on every other
+revision are unchanged.
+
+### Fixed
+
+- **Shunt 4 read 1 W low from about 102 W up.** The `MANUAL_OFFSETS` rows for
+  shunt 4 at 108–168 W were missing from the driver's copy of the table.
+- **Wrong offset row at exact midpoints.** Values halfway between two 12 W
+  steps rounded up; HakoFoundry rounds ties to even. Usually a 1 W difference,
+  but 12 W on shunt 3 at exactly 150 W.
+
+### Corrected
+
+- The 0.3.0 note below that the offsets table matched HakoFoundry
+  "byte-for-byte" was wrong: the shunt 4 rows above were missing.
+
 ## [0.3.0] — 2026-05-28
 
 Reliability and cleanup release. No ABI or feature changes; existing sysfs
