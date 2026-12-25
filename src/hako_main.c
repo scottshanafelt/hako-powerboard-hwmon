@@ -60,9 +60,17 @@
 #define HAKO_CTRL_RTS		0x02
 
 #define HAKO_NUM_CHAN		3
-#define HAKO_CACHE_TTL_DEFAULT	HZ		/* 1 second */
-#define HAKO_CACHE_TTL_MIN_MS	100		/* 10 reads per second max */
-#define HAKO_CACHE_TTL_MAX_MS	60000		/* one read per minute */
+#define HAKO_POLL_DEFAULT_MS	1000
+#define HAKO_POLL_MIN_MS	100
+#define HAKO_POLL_MAX_MS	60000
+/* Hides one lost reply (it takes up to 5.5 s to recover) but not a dead board. */
+#define HAKO_STALE_MS		8000
+
+struct hako_reading {
+	long val[HAKO_POWER_NUM_CHAN];
+	unsigned long updated;		/* jiffies */
+	bool valid;
+};
 
 struct hako_data {
 	struct usb_device *udev;
@@ -114,25 +122,19 @@ struct hako_data {
 	 */
 	bool jumper_fw_active;
 
-	/* Tunable via update_interval sysfs attr. */
-	unsigned long cache_ttl;
-
-	/* hwmon registration */
 	struct device *hwmon_dev;
 
-	/* per-class jiffies-based cache, row order */
-	struct {
-		long val[HAKO_NUM_CHAN];
-		unsigned long last_jiffies;
-		bool valid;
-	} pwm_cache, fan_cache;
+	long pwm[HAKO_NUM_CHAN];	/* live values, row order; xfer_lock */
 
-	/* power readings cached in microwatts, shunt 1-4 order */
-	struct {
-		long val[HAKO_POWER_NUM_CHAN];
-		unsigned long last_jiffies;
-		bool valid;
-	} power_cache;
+	/*
+	 * Latest sensor values, filled in by poll_work. A fan reading takes the
+	 * board a second, so readers never wait for one.
+	 */
+	struct delayed_work poll_work;
+	unsigned int interval_ms;	/* pause between polls */
+	spinlock_t cache_lock;
+	struct hako_reading fan;	/* RPM, row order */
+	struct hako_reading power;	/* microwatts, shunt order */
 };
 
 static int hako_find_ctrl_ifnum(struct usb_device *udev)
@@ -481,14 +483,10 @@ static int hako_init_pwm(struct hako_data *data)
 
 	guard(mutex)(&data->xfer_lock);
 
-	ret = hako_query_eeprom_pwm_locked(data, data->pwm_cache.val);
+	ret = hako_query_eeprom_pwm_locked(data, data->pwm);
 	if (!ret)
-		ret = hako_send_pwm(data, 'U', data->pwm_cache.val);
-	if (ret)
-		return ret;
-
-	data->pwm_cache.valid = true;
-	return 0;
+		ret = hako_send_pwm(data, 'U', data->pwm);
+	return ret;
 }
 
 /* Set one row's live PWM. U: carries all three rows and does not wear out the EEPROM. */
@@ -507,14 +505,14 @@ static int hako_set_pwm(struct hako_data *data, int channel, long val)
 	mutex_lock(&data->xfer_lock);
 
 	for (i = 0; i < HAKO_NUM_CHAN; i++)
-		row[i] = data->pwm_cache.val[i];
+		row[i] = data->pwm[i];
 	row[channel] = val;
 
 	ret = hako_send_pwm(data, 'U', row);
 	if (ret)
 		goto out;
 
-	data->pwm_cache.val[channel] = val;
+	data->pwm[channel] = val;
 
 out:
 	mutex_unlock(&data->xfer_lock);
@@ -544,7 +542,7 @@ static int hako_set_default_pwm(struct hako_data *data, int channel, long val)
 	mutex_lock(&data->xfer_lock);
 
 	for (i = 0; i < HAKO_NUM_CHAN; i++)
-		live[i] = data->pwm_cache.val[i];
+		live[i] = data->pwm[i];
 
 	ret = hako_query_eeprom_pwm_locked(data, eeprom);
 	if (ret)
@@ -575,63 +573,73 @@ static int hako_get_default_pwm(struct hako_data *data, int channel, long *out)
 	return 0;
 }
 
-/*
- * T: response is already in row order; raw * 30 = RPM. The staleness check
- * and the cache update both run under xfer_lock so two concurrent readers
- * that race past a stale deadline don't each issue a redundant USB round-trip.
- */
-static int hako_refresh_fan(struct hako_data *data)
+static void hako_store(struct hako_data *data, struct hako_reading *reading,
+		       const long *val, int count)
 {
-	int raw[HAKO_NUM_CHAN];
-	int ret = 0, i;
-
-	mutex_lock(&data->xfer_lock);
-
-	if (data->fan_cache.valid &&
-	    time_before(jiffies, data->fan_cache.last_jiffies + data->cache_ttl))
-		goto out;
-
-	ret = hako_query_ints(data, "T:\n", raw, HAKO_NUM_CHAN);
-	if (ret)
-		goto out;
-
-	for (i = 0; i < HAKO_NUM_CHAN; i++)
-		data->fan_cache.val[i] = max(raw[i], 0) * 30;
-	data->fan_cache.last_jiffies = jiffies;
-	data->fan_cache.valid = true;
-	ret = 0;
-out:
-	mutex_unlock(&data->xfer_lock);
-	return ret;
+	guard(spinlock)(&data->cache_lock);
+	memcpy(reading->val, val, count * sizeof(*val));
+	reading->updated = jiffies;
+	reading->valid = true;
 }
 
-/*
- * W: response is 4 signed ADC ints; we cache microwatts in shunt order.
- * Staleness check and cache update run under xfer_lock (see hako_refresh_fan).
- */
-static int hako_refresh_power(struct hako_data *data)
+static int hako_load(struct hako_data *data, const struct hako_reading *reading,
+		     int channel, long *val)
 {
-	int raw[HAKO_POWER_NUM_CHAN];
-	int ret = 0;
+	unsigned long max_age = msecs_to_jiffies(data->interval_ms +
+						 HAKO_STALE_MS);
 
-	mutex_lock(&data->xfer_lock);
+	guard(spinlock)(&data->cache_lock);
+	if (!reading->valid || time_after(jiffies, reading->updated + max_age))
+		return -ETIMEDOUT;
+	*val = reading->val[channel];
+	return 0;
+}
 
-	if (data->power_cache.valid &&
-	    time_before(jiffies, data->power_cache.last_jiffies + data->cache_ttl))
-		goto out;
+/* T: counts tach pulses per row for one second; two per revolution. */
+static int hako_poll_fan(struct hako_data *data)
+{
+	long rpm[HAKO_NUM_CHAN];
+	int raw[HAKO_NUM_CHAN];
+	int i, ret;
 
-	ret = hako_query_ints(data, "W:\n", raw, HAKO_POWER_NUM_CHAN);
+	scoped_guard(mutex, &data->xfer_lock)
+		ret = hako_query_ints(data, "T:\n", raw, HAKO_NUM_CHAN);
 	if (ret)
-		goto out;
+		return ret;
 
-	hako_power_from_raw(data->hw_major, data->hw_minor, raw,
-			    data->power_cache.val);
-	data->power_cache.last_jiffies = jiffies;
-	data->power_cache.valid = true;
-	ret = 0;
-out:
-	mutex_unlock(&data->xfer_lock);
-	return ret;
+	for (i = 0; i < HAKO_NUM_CHAN; i++)
+		rpm[i] = max(raw[i], 0) * 30;
+	hako_store(data, &data->fan, rpm, HAKO_NUM_CHAN);
+	return 0;
+}
+
+static int hako_poll_power(struct hako_data *data)
+{
+	long uw[HAKO_POWER_NUM_CHAN];
+	int raw[HAKO_POWER_NUM_CHAN];
+	int ret;
+
+	scoped_guard(mutex, &data->xfer_lock)
+		ret = hako_query_ints(data, "W:\n", raw, HAKO_POWER_NUM_CHAN);
+	if (ret)
+		return ret;
+
+	hako_power_from_raw(data->hw_major, data->hw_minor, raw, uw);
+	hako_store(data, &data->power, uw, HAKO_POWER_NUM_CHAN);
+	return 0;
+}
+
+static void hako_poll(struct work_struct *work)
+{
+	struct hako_data *data = container_of(to_delayed_work(work),
+					      struct hako_data, poll_work);
+
+	/* on failure the last value stands until hako_load() calls it stale */
+	hako_poll_power(data);
+	hako_poll_fan(data);
+
+	queue_delayed_work(system_long_wq, &data->poll_work,
+			   msecs_to_jiffies(data->interval_ms));
 }
 
 static const char * const hako_row_labels[HAKO_NUM_CHAN] = {
@@ -683,12 +691,11 @@ static int hako_read(struct device *dev, enum hwmon_sensor_types type,
 		     u32 attr, int channel, long *val)
 {
 	struct hako_data *data = dev_get_drvdata(dev);
-	int ret;
 
 	if (type == hwmon_chip) {
 		if (attr != hwmon_chip_update_interval)
 			return -EOPNOTSUPP;
-		*val = jiffies_to_msecs(data->cache_ttl);
+		*val = data->interval_ms;
 		return 0;
 	}
 
@@ -701,17 +708,13 @@ static int hako_read(struct device *dev, enum hwmon_sensor_types type,
 			return -EINVAL;
 		if (attr != hwmon_fan_input)
 			return -EOPNOTSUPP;
-		ret = hako_refresh_fan(data);
-		if (ret)
-			return ret;
-		*val = data->fan_cache.val[channel];
-		return 0;
+		return hako_load(data, &data->fan, channel, val);
 	case hwmon_pwm:
 		if (channel >= HAKO_NUM_CHAN)
 			return -EINVAL;
 		switch (attr) {
 		case hwmon_pwm_input:
-			*val = data->pwm_cache.val[channel];
+			*val = data->pwm[channel];
 			return 0;
 		case hwmon_pwm_enable:
 			*val = 1; /* manual; firmware has no closed-loop */
@@ -726,11 +729,7 @@ static int hako_read(struct device *dev, enum hwmon_sensor_types type,
 			return -EINVAL;
 		if (attr != hwmon_power_input)
 			return -EOPNOTSUPP;
-		ret = hako_refresh_power(data);
-		if (ret)
-			return ret;
-		*val = data->power_cache.val[channel];
-		return 0;
+		return hako_load(data, &data->power, channel, val);
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -765,9 +764,10 @@ static int hako_write(struct device *dev, enum hwmon_sensor_types type,
 	if (type == hwmon_chip) {
 		if (attr != hwmon_chip_update_interval)
 			return -EOPNOTSUPP;
-		if (val < HAKO_CACHE_TTL_MIN_MS || val > HAKO_CACHE_TTL_MAX_MS)
+		if (val < HAKO_POLL_MIN_MS || val > HAKO_POLL_MAX_MS)
 			return -EINVAL;
-		data->cache_ttl = msecs_to_jiffies(val);
+		data->interval_ms = val;
+		mod_delayed_work(system_long_wq, &data->poll_work, 0);
 		return 0;
 	}
 
@@ -998,7 +998,9 @@ static int hako_probe(struct usb_interface *intf,
 	spin_lock_init(&data->rx_lock);
 	init_completion(&data->reply_done);
 	INIT_DELAYED_WORK(&data->rx_retry, hako_rx_retry);
-	data->cache_ttl = HAKO_CACHE_TTL_DEFAULT;
+	data->interval_ms = HAKO_POLL_DEFAULT_MS;
+	spin_lock_init(&data->cache_lock);
+	INIT_DELAYED_WORK(&data->poll_work, hako_poll);
 
 	ret = usb_find_common_endpoints(intf->cur_altsetting,
 					&ep_in, &ep_out, NULL, NULL);
@@ -1093,6 +1095,13 @@ static int hako_probe(struct usb_interface *intf,
 		goto err_kill_urb;
 	}
 
+	/*
+	 * Have readings ready before the first read. If this fails, carry on:
+	 * the fans can still be controlled, and hako_poll() keeps trying.
+	 */
+	hako_poll_power(data);
+	hako_poll_fan(data);
+
 	data->hwmon_dev = hwmon_device_register_with_info(&intf->dev,
 							  HAKO_DRV_NAME,
 							  data,
@@ -1105,6 +1114,8 @@ static int hako_probe(struct usb_interface *intf,
 	}
 
 	usb_set_intfdata(intf, data);
+	queue_delayed_work(system_long_wq, &data->poll_work,
+			   msecs_to_jiffies(data->interval_ms));
 	return 0;
 
 err_kill_urb:
@@ -1131,6 +1142,7 @@ static void hako_disconnect(struct usb_interface *intf)
 	 * sysfs reads to finish before returning.
 	 */
 	hwmon_device_unregister(data->hwmon_dev);
+	cancel_delayed_work_sync(&data->poll_work);
 
 	/*
 	 * Before letting the device go, push the EEPROM-stored defaults via U:
@@ -1169,6 +1181,7 @@ static int hako_suspend(struct usb_interface *intf, pm_message_t message)
 
 	if (!data)
 		return 0;
+	cancel_delayed_work_sync(&data->poll_work);
 	hako_rx_stop(data);
 	return 0;
 }
@@ -1195,13 +1208,12 @@ static int hako_resume(struct usb_interface *intf)
 	msleep(100);
 
 	mutex_lock(&data->xfer_lock);
-	data->fan_cache.valid = false;
-	data->power_cache.valid = false;
-	if (data->pwm_cache.valid)
-		ret = hako_send_pwm(data, 'U', data->pwm_cache.val);
+	ret = hako_send_pwm(data, 'U', data->pwm);
 	mutex_unlock(&data->xfer_lock);
 	if (ret)
 		dev_warn(&intf->dev, "fan speeds not restored: %d\n", ret);
+
+	queue_delayed_work(system_long_wq, &data->poll_work, 0);
 
 	return 0;
 }
