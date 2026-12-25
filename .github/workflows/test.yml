@@ -11,7 +11,7 @@ jobs:
   power:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: test/run_power_test.sh
 
   build:
@@ -25,15 +25,15 @@ jobs:
             setup: apk add --no-cache linux-lts-dev build-base bash perl elfutils-dev
           - name: Debian 13
             image: debian:trixie
-            setup: apt-get update -qq && apt-get install -y -qq --no-install-recommends make gcc linux-headers-amd64
+            setup: apt-get update -qq && apt-get install -y -qq --no-install-recommends make gcc perl linux-headers-amd64
           - name: Debian unstable (newest)
             image: debian:sid
-            setup: apt-get update -qq && apt-get install -y -qq --no-install-recommends make gcc linux-headers-amd64
+            setup: apt-get update -qq && apt-get install -y -qq --no-install-recommends make gcc perl linux-headers-amd64
     name: build on ${{ matrix.name }}
     container: ${{ matrix.image }}
     steps:
       - run: ${{ matrix.setup }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: build, treating warnings as errors
         run: |
           set -- /lib/modules/*/build
@@ -43,11 +43,11 @@ jobs:
     name: driver against a simulated board
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: test/vm/run.sh
 
   scripts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: shellcheck -S warning test/*.sh test/vm/run.sh udev/hako-powerboard-bind ./*.sh
