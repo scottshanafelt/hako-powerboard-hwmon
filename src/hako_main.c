@@ -27,6 +27,7 @@
 #include <linux/string.h>
 #include <linux/usb.h>
 #include <linux/usb/cdc.h>
+#include <linux/workqueue.h>
 
 #include "hako_power.h"
 
@@ -39,6 +40,7 @@
 #define HAKO_TX_BUF_SZ		64
 #define HAKO_LINE_SZ		64
 #define HAKO_REPLY_TMO_MS	2000	/* T: takes the board a full second */
+#define HAKO_RX_RETRY_MS	100
 #define HAKO_QUIET_MS		1500	/* longer than any reply takes */
 
 /* fw_quirks bits, set at probe based on V: response */
@@ -70,6 +72,8 @@ struct hako_data {
 
 	struct urb *rx_urb;
 	u8 *rx_buf;
+	struct delayed_work rx_retry;	/* restarts rx_urb after an error */
+	bool rx_halted;
 
 	/*
 	 * DMA-safe TX scratch buffer; usb_bulk_msg requires non-stack memory.
@@ -188,29 +192,67 @@ static void hako_rx_complete(struct urb *urb)
 {
 	struct hako_data *data = urb->context;
 	unsigned long flags;
-	int i;
+	int i, ret;
 
 	switch (urb->status) {
 	case 0:
+		spin_lock_irqsave(&data->rx_lock, flags);
+		for (i = 0; i < urb->actual_length; i++)
+			hako_rx_byte(data, data->rx_buf[i]);
+		spin_unlock_irqrestore(&data->rx_lock, flags);
+
+		ret = usb_submit_urb(urb, GFP_ATOMIC);
+		/* -EPERM: hako_rx_stop() is in progress */
+		if (!ret || ret == -EPERM || ret == -ENODEV)
+			return;
 		break;
 	case -ECONNRESET:
 	case -ENOENT:
 	case -ESHUTDOWN:
-		/* device gone or unbinding; do not resubmit */
+		/* stopped, or the device is gone */
 		return;
-	default:
-		dev_dbg(&data->intf->dev, "rx urb status %d\n", urb->status);
-		goto resubmit;
+	case -EPIPE:
+		data->rx_halted = true;
+		break;
 	}
 
-	spin_lock_irqsave(&data->rx_lock, flags);
-	for (i = 0; i < urb->actual_length; i++)
-		hako_rx_byte(data, data->rx_buf[i]);
-	spin_unlock_irqrestore(&data->rx_lock, flags);
+	/* Resubmitting straight away could spin on a persistent error. */
+	schedule_delayed_work(&data->rx_retry,
+			      msecs_to_jiffies(HAKO_RX_RETRY_MS));
+}
 
-resubmit:
-	if (usb_submit_urb(urb, GFP_ATOMIC))
-		dev_err(&data->intf->dev, "rx urb resubmit failed\n");
+static void hako_rx_retry(struct work_struct *work)
+{
+	struct hako_data *data = container_of(to_delayed_work(work),
+					      struct hako_data, rx_retry);
+	int ret = 0;
+
+	if (data->rx_halted)
+		ret = usb_clear_halt(data->udev, data->rx_urb->pipe);
+	if (!ret) {
+		data->rx_halted = false;
+		ret = usb_submit_urb(data->rx_urb, GFP_KERNEL);
+	}
+	if (!ret || ret == -EPERM || ret == -ENODEV)
+		return;
+
+	dev_warn_ratelimited(&data->intf->dev,
+			     "cannot restart receiving: %d\n", ret);
+	schedule_delayed_work(&data->rx_retry,
+			      msecs_to_jiffies(HAKO_RX_RETRY_MS));
+}
+
+static int hako_rx_start(struct hako_data *data)
+{
+	usb_unpoison_urb(data->rx_urb);
+	return usb_submit_urb(data->rx_urb, GFP_KERNEL);
+}
+
+static void hako_rx_stop(struct hako_data *data)
+{
+	/* once poisoned, neither path below can submit it again */
+	usb_poison_urb(data->rx_urb);
+	cancel_delayed_work_sync(&data->rx_retry);
 }
 
 /*
@@ -974,6 +1016,7 @@ static int hako_probe(struct usb_interface *intf,
 	mutex_init(&data->xfer_lock);
 	spin_lock_init(&data->rx_lock);
 	init_completion(&data->reply_done);
+	INIT_DELAYED_WORK(&data->rx_retry, hako_rx_retry);
 	data->cache_ttl = HAKO_CACHE_TTL_DEFAULT;
 
 	ret = usb_find_common_endpoints(intf->cur_altsetting,
@@ -1009,7 +1052,7 @@ static int hako_probe(struct usb_interface *intf,
 			  data->rx_buf, HAKO_RX_BUF_SZ,
 			  hako_rx_complete, data);
 
-	ret = usb_submit_urb(data->rx_urb, GFP_KERNEL);
+	ret = hako_rx_start(data);
 	if (ret) {
 		dev_err(&intf->dev, "rx urb submit failed: %d\n", ret);
 		goto err_free_urb;
@@ -1077,7 +1120,7 @@ static int hako_probe(struct usb_interface *intf,
 	return 0;
 
 err_kill_urb:
-	usb_kill_urb(data->rx_urb);
+	hako_rx_stop(data);
 err_free_urb:
 	usb_free_urb(data->rx_urb);
 err_put:
@@ -1120,7 +1163,7 @@ static void hako_disconnect(struct usb_interface *intf)
 
 	/* Deassert DTR/RTS so cdc-acm's next bind sees a clean transition. */
 	hako_set_control_line(data, 0);
-	usb_kill_urb(data->rx_urb);
+	hako_rx_stop(data);
 	usb_free_urb(data->rx_urb);
 	usb_put_dev(data->udev);
 
@@ -1155,7 +1198,7 @@ static int hako_suspend(struct usb_interface *intf, pm_message_t message)
 
 	if (!data)
 		return 0;
-	usb_kill_urb(data->rx_urb);
+	hako_rx_stop(data);
 	return 0;
 }
 
@@ -1167,7 +1210,7 @@ static int hako_resume(struct usb_interface *intf)
 	if (!data)
 		return 0;
 
-	ret = usb_submit_urb(data->rx_urb, GFP_KERNEL);
+	ret = hako_rx_start(data);
 	if (ret) {
 		dev_err(&intf->dev, "rx urb resubmit on resume failed: %d\n",
 			ret);
