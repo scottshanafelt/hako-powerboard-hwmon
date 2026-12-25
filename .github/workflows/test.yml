@@ -36,8 +36,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: build, treating warnings as errors
         run: |
-          kdir=$(ls -d /lib/modules/*/build | head -n 1)
-          make -C "$kdir" M="$PWD/src" W=1 KCFLAGS=-Werror modules
+          set -- /lib/modules/*/build
+          make -C "$1" M="$PWD/src" W=1 KCFLAGS=-Werror modules
 
   vm:
     name: driver against a simulated board
@@ -50,4 +50,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck -S warning test/*.sh test/vm/run.sh udev/hako-powerboard-bind *.sh
+      - run: shellcheck -S warning test/*.sh test/vm/run.sh udev/hako-powerboard-bind ./*.sh
