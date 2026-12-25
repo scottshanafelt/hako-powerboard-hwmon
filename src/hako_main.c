@@ -19,13 +19,14 @@
 #include <linux/hwmon.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
-#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/usb.h>
 #include <linux/usb/cdc.h>
+
+#include "hako_power.h"
 
 #define HAKO_DRV_NAME		"hako_powerboard"
 
@@ -54,7 +55,6 @@
 #define HAKO_CTRL_RTS		0x02
 
 #define HAKO_NUM_CHAN		3
-#define HAKO_POWER_NUM_CHAN	4
 #define HAKO_CACHE_TTL_DEFAULT	HZ		/* 1 second */
 #define HAKO_CACHE_TTL_MIN_MS	100		/* 10 reads per second max */
 #define HAKO_CACHE_TTL_MAX_MS	60000		/* one read per minute */
@@ -123,20 +123,6 @@ struct hako_data {
 		unsigned long last_jiffies;
 		bool valid;
 	} power_cache;
-};
-
-/*
- * Per-hardware-rev linear calibration for the W: ADC readings, scaled by 1000
- * to keep integer math exact. Foundry's formula per channel:
- *   if raw <= 0: current = 0
- *   else:        current_A = (raw - intercept) / slope
- *   power_W      = current_A * 12
- *
- * HW 2.2 and 2.3 use multivariate regression instead — see hako_calc_mv22_w.
- */
-struct hako_power_cal {
-	s32 intercept_x1000;
-	u32 slope_x1000;
 };
 
 static int hako_find_ctrl_ifnum(struct usb_device *udev)
@@ -589,207 +575,6 @@ static int hako_parse_4sints(const char *resp, long *out)
 	return n == 4 ? 0 : -EINVAL;
 }
 
-static bool hako_uses_multivariate(u8 hw_major, u8 hw_minor)
-{
-	return hw_major == 2 && (hw_minor == 2 || hw_minor == 3);
-}
-
-/*
- * Linear-calibration lookup for hw revs that don't use the multivariate
- * regression. Caller must check hako_uses_multivariate first; for HW 2.2/2.3
- * this returns the modern cal but the value is meaningless.
- */
-static const struct hako_power_cal *hako_get_linear_cal(u8 hw_major, u8 hw_minor)
-{
-	static const struct hako_power_cal cal_2_0 = { -1375, 3574 };
-	static const struct hako_power_cal cal_2_1 = { -1069, 3284 };
-	static const struct hako_power_cal cal_modern = { 0, 925250 };
-
-	if (hw_major == 2) {
-		if (hw_minor == 0)
-			return &cal_2_0;
-		if (hw_minor == 1)
-			return &cal_2_1;
-	}
-	return &cal_modern; /* 2.4, 2.5, 2.6+, and any non-HW-2 fallback */
-}
-
-/*
- * HW 2.2 / 2.3 multivariate regression. Per-shunt coefficients are
- * Foundry's float values * 12 V * 1e12, so each c[j] * features[j] yields
- * a contribution to power in picowatts. Output matches Foundry's
- * _calculate_wattage_22 across the full load range, except that negative
- * results are clamped to 0 (Foundry's offsets can yield -1 to -3 W).
- */
-struct hako_mv22_row {
-	s64 c[11];
-};
-
-static const struct hako_mv22_row hako_mv22_coefs[HAKO_POWER_NUM_CHAN] = {
-	{ { 253200000000LL, 12720000000LL, -17160000LL, -15720000LL, -14520000LL,
-	    -15600LL, -17040LL, -19320LL, -1332LL, -1476LL, -1740LL } },
-	{ { -267600000000LL, -14520000LL, 12720000000LL, -13320000LL, -12120000LL,
-	    -14520LL, -15720LL, -17160LL, -1452LL, -1596LL, -1860LL } },
-	{ { -294000000000LL, -12120000LL, -15720000LL, 12720000000LL, -10920000LL,
-	    -13320LL, -14520LL, -15720LL, -1572LL, -1716LL, -1980LL } },
-	{ { -337200000000LL, -9720000LL, -13320000LL, -14520000LL, 12720000000LL,
-	    -12120LL, -13320LL, -14520LL, -1692LL, -1836LL, -2100LL } },
-};
-
-/*
- * Foundry's MANUAL_OFFSETS table: post-correction by argmax-shunt and
- * rounded-to-12W key. Empirically derived calibration fudge that nets
- * ~1% accuracy improvement on the multivariate output.
- */
-struct hako_mv22_off_entry {
-	int wattage;             /* expected wattage key (multiple of 12); 0 = sentinel */
-	int offset[HAKO_POWER_NUM_CHAN];
-};
-
-static const struct hako_mv22_off_entry hako_mv22_off_s1[] = {
-	{ 108, { 1, 0, 0, 0 } }, { 120, { 1, 0, 0, 0 } }, { 132, { 1, 0, 0, 0 } },
-	{ 144, { 13, 0, 0, 0 } }, { 156, { 13, 0, 0, 0 } }, { 168, { 1, 0, 0, 0 } },
-	{ 0, { 0, 0, 0, 0 } },
-};
-
-static const struct hako_mv22_off_entry hako_mv22_off_s2[] = {
-	{ 24, { 0, 1, 0, 0 } }, { 36, { 0, 1, 0, 0 } }, { 48, { 0, 1, 0, 0 } },
-	{ 60, { 0, 1, 0, 0 } }, { 72, { 0, 1, -1, 0 } }, { 84, { 0, 1, -1, 0 } },
-	{ 96, { 0, 1, -1, 0 } }, { 108, { 0, 1, -1, 0 } }, { 120, { 0, 1, -2, 0 } },
-	{ 132, { 0, 1, -2, 0 } }, { 144, { 0, 1, -2, 0 } }, { 156, { 0, 1, -2, 0 } },
-	{ 168, { 0, 1, -2, 0 } },
-	{ 0, { 0, 0, 0, 0 } },
-};
-
-static const struct hako_mv22_off_entry hako_mv22_off_s3[] = {
-	{ 24, { 0, 0, 1, 0 } }, { 36, { 0, 0, 1, 0 } }, { 48, { 0, 0, 1, 0 } },
-	{ 60, { 0, -1, 1, 0 } }, { 72, { 0, -1, 1, 0 } }, { 84, { 0, -1, 1, 0 } },
-	{ 96, { 0, -1, 1, 0 } }, { 108, { 0, -1, 1, 0 } }, { 120, { 0, -2, 1, 0 } },
-	{ 132, { 0, -2, 1, 0 } }, { 144, { 0, -2, -11, 0 } }, { 156, { 0, -2, 1, 0 } },
-	{ 168, { 0, -3, 1, 0 } },
-	{ 0, { 0, 0, 0, 0 } },
-};
-
-static const struct hako_mv22_off_entry hako_mv22_off_s4[] = {
-	{ 12, { 0, 0, 0, 1 } }, { 24, { 0, 0, 0, 1 } }, { 36, { 0, 0, 0, 1 } },
-	{ 48, { 0, 0, 0, 1 } }, { 60, { 0, 0, 0, 1 } }, { 72, { 0, 0, 0, 1 } },
-	{ 84, { 0, 0, 0, 1 } }, { 96, { 0, 0, 0, 1 } }, { 108, { 0, 0, 0, 1 } },
-	{ 120, { 0, 0, 0, 1 } }, { 132, { 0, 0, 0, 1 } }, { 144, { 0, 0, 0, 1 } },
-	{ 156, { 0, 0, 0, 1 } }, { 168, { 0, 0, 0, 1 } },
-	{ 0, { 0, 0, 0, 0 } },
-};
-
-static const struct hako_mv22_off_entry * const
-hako_mv22_off_tables[HAKO_POWER_NUM_CHAN] = {
-	hako_mv22_off_s1, hako_mv22_off_s2, hako_mv22_off_s3, hako_mv22_off_s4,
-};
-
-/*
- * Divide, rounding to nearest with ties to even. Foundry rounds with numpy and
- * Python round(), which both do this; rounding ties up instead picks the wrong
- * offset row at the midpoint between two 12 W steps. d must be even.
- */
-static u64 hako_div_round_even(u64 n, u64 d)
-{
-	u64 rem;
-	u64 q = div64_u64_rem(n, d, &rem);
-
-	if (rem > d / 2 || (rem == d / 2 && (q & 1)))
-		q++;
-	return q;
-}
-
-static void hako_calc_mv22_w(const long raw[HAKO_POWER_NUM_CHAN],
-			     int wattages[HAKO_POWER_NUM_CHAN])
-{
-	s64 features[11];
-	s64 sum;
-	int i, j;
-	int active_idx;
-	int active_w;
-	int expected_w;
-	const struct hako_mv22_off_entry *table;
-
-	features[0] = 1;
-	features[1] = raw[0];
-	features[2] = raw[1];
-	features[3] = raw[2];
-	features[4] = raw[3];
-	features[5] = (s64)raw[0] * raw[1];
-	features[6] = (s64)raw[0] * raw[2];
-	features[7] = (s64)raw[0] * raw[3];
-	features[8] = (s64)raw[1] * raw[2];
-	features[9] = (s64)raw[1] * raw[3];
-	features[10] = (s64)raw[2] * raw[3];
-
-	for (i = 0; i < HAKO_POWER_NUM_CHAN; i++) {
-		sum = 0;
-		for (j = 0; j < 11; j++)
-			sum += hako_mv22_coefs[i].c[j] * features[j];
-		/* sum is in pW; round to nearest W, clamp negatives to 0 */
-		if (sum <= 0)
-			wattages[i] = 0;
-		else
-			wattages[i] = (int)hako_div_round_even(sum,
-							       1000000000000ULL);
-	}
-
-	/* find argmax */
-	active_idx = 0;
-	active_w = wattages[0];
-	for (i = 1; i < HAKO_POWER_NUM_CHAN; i++) {
-		if (wattages[i] > active_w) {
-			active_w = wattages[i];
-			active_idx = i;
-		}
-	}
-
-	/* round to nearest multiple of 12 */
-	expected_w = (int)hako_div_round_even(active_w, 12) * 12;
-
-	/* lookup and apply manual offsets */
-	table = hako_mv22_off_tables[active_idx];
-	for (i = 0; table[i].wattage != 0; i++) {
-		if (table[i].wattage == expected_w) {
-			for (j = 0; j < HAKO_POWER_NUM_CHAN; j++)
-				wattages[j] += table[i].offset[j];
-			break;
-		}
-	}
-
-	/* offsets can push values negative; reclamp */
-	for (i = 0; i < HAKO_POWER_NUM_CHAN; i++)
-		if (wattages[i] < 0)
-			wattages[i] = 0;
-}
-
-/*
- * Convert a raw W: reading to microwatts using the per-rev linear calibration.
- * Foundry's formula:
- *     if raw <= 0: current_A = 0
- *     else:        current_A = (raw - intercept) / slope
- *     power_W   = current_A * 12
- *
- * Integer math: scale slope and intercept by 1000 so we can do exact
- * arithmetic. power_uW = (raw*1000 - intercept_x1000) * 12_000_000 / slope_x1000.
- * Use u64 intermediate to avoid overflow (raw up to a few thousand, times
- * 12_000_000, times 1000 lands around 10^13).
- */
-static u64 hako_raw_to_uw(long raw, const struct hako_power_cal *cal)
-{
-	s64 sub;
-	u64 num;
-
-	if (raw <= 0)
-		return 0;
-
-	sub = (s64)raw * 1000 - cal->intercept_x1000;
-	if (sub <= 0)
-		return 0;
-	num = (u64)sub * 12000000ULL;
-	return div_u64(num, cal->slope_x1000);
-}
-
 /*
  * W: response is 4 signed ADC ints; we cache microwatts in shunt order.
  * Staleness check and cache update run under xfer_lock (see hako_refresh_fan).
@@ -798,7 +583,7 @@ static int hako_refresh_power(struct hako_data *data)
 {
 	char resp[HAKO_RESP_BUF_SZ];
 	long raw[HAKO_POWER_NUM_CHAN];
-	int ret = 0, i;
+	int ret = 0;
 
 	mutex_lock(&data->xfer_lock);
 
@@ -815,20 +600,8 @@ static int hako_refresh_power(struct hako_data *data)
 		goto out;
 	}
 
-	if (hako_uses_multivariate(data->hw_major, data->hw_minor)) {
-		int w[HAKO_POWER_NUM_CHAN];
-
-		hako_calc_mv22_w(raw, w);
-		for (i = 0; i < HAKO_POWER_NUM_CHAN; i++)
-			data->power_cache.val[i] = (long)w[i] * 1000000L;
-	} else {
-		const struct hako_power_cal *cal =
-			hako_get_linear_cal(data->hw_major, data->hw_minor);
-
-		for (i = 0; i < HAKO_POWER_NUM_CHAN; i++)
-			data->power_cache.val[i] =
-				(long)hako_raw_to_uw(raw[i], cal);
-	}
+	hako_power_from_raw(data->hw_major, data->hw_minor, raw,
+			    data->power_cache.val);
 	data->power_cache.last_jiffies = jiffies;
 	data->power_cache.valid = true;
 	ret = 0;

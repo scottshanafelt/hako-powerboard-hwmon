@@ -1,0 +1,40 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  power:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test/run_power_test.sh
+
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux 6.6 (oldest supported)
+            image: alpine:3.20
+            setup: apk add --no-cache linux-lts-dev build-base bash perl elfutils-dev
+          - name: Debian 13
+            image: debian:trixie
+            setup: apt-get update -qq && apt-get install -y -qq --no-install-recommends make gcc linux-headers-amd64
+          - name: Debian unstable (newest)
+            image: debian:sid
+            setup: apt-get update -qq && apt-get install -y -qq --no-install-recommends make gcc linux-headers-amd64
+    name: build on ${{ matrix.name }}
+    container: ${{ matrix.image }}
+    steps:
+      - run: ${{ matrix.setup }}
+      - uses: actions/checkout@v4
+      - name: build, treating warnings as errors
+        run: |
+          kdir=$(ls -d /lib/modules/*/build | head -n 1)
+          make -C "$kdir" M="$PWD/src" W=1 KCFLAGS=-Werror modules
