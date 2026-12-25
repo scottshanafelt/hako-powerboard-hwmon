@@ -11,7 +11,6 @@ UDEVDIR ?= $(DESTDIR)/etc/udev/rules.d
 UDEVLIB ?= $(DESTDIR)/usr/lib/udev
 
 DKMS_SRC := /usr/src/$(PACKAGE_NAME)-$(PACKAGE_VERSION)
-REPO_DIR := $(abspath .)
 
 .PHONY: help all module module-clean \
         install uninstall \
@@ -30,7 +29,7 @@ help:
 	@echo "  uninstall       reverse of install"
 	@echo "  install-udev    just the udev rule"
 	@echo "  dkms-install    just the DKMS register + build + install"
-	@echo "  dkms-uninstall  remove from DKMS tree (and the symlink under /usr/src)"
+	@echo "  dkms-uninstall  remove from DKMS tree (and its copy of the source)"
 
 module:
 	$(MAKE) -C src
@@ -53,24 +52,9 @@ uninstall-udev:
 	rm -f $(UDEVDIR)/99-hako-powerboard.rules $(UDEVLIB)/hako-powerboard-bind
 	-udevadm control --reload
 
-# Symlink /usr/src/<pkg>-<ver> at the current checkout so DKMS rebuilds
-# pick up the latest source after a `git pull` without copying.
 dkms-install:
-	@if [ -e $(DKMS_SRC) ] && [ ! -L $(DKMS_SRC) ]; then \
-		echo "$(DKMS_SRC) exists and is not a symlink — refusing to overwrite" >&2; \
-		exit 1; \
-	fi
-	@if [ "$$(readlink $(DKMS_SRC) 2>/dev/null)" != "$(REPO_DIR)" ]; then \
-		rm -f $(DKMS_SRC); \
-		ln -s $(REPO_DIR) $(DKMS_SRC); \
-		echo "linked $(DKMS_SRC) -> $(REPO_DIR)"; \
-	fi
-	-dkms remove $(PACKAGE_NAME)/$(PACKAGE_VERSION) --all
-	-dkms add $(PACKAGE_NAME)/$(PACKAGE_VERSION)
-	dkms install $(PACKAGE_NAME)/$(PACKAGE_VERSION) --force
+	./dkms-install.sh
 
 dkms-uninstall:
 	-dkms remove $(PACKAGE_NAME)/$(PACKAGE_VERSION) --all
-	@if [ -L $(DKMS_SRC) ]; then \
-		rm -f $(DKMS_SRC); \
-	fi
+	if [ -L $(DKMS_SRC) ]; then rm $(DKMS_SRC); else rm -rf $(DKMS_SRC); fi
