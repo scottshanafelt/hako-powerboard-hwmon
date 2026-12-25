@@ -3,23 +3,48 @@
 All notable changes to the `hako-powerboard` driver, tracked in
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) form.
 
-## [0.3.1] — Unreleased
+## [0.4.0] — Unreleased
 
-Power calibration fixes for HW 2.2 / 2.3 boards. Readings on every other
-revision are unchanged.
+### Changed
+
+- **Needs Linux 6.6 or newer.**
+- **Reads return at once.** The sensors are polled in the background. A fan
+  read used to wait a second for the board, and held up everything else.
+- One lost reply no longer makes a read fail. After `update_interval` + 8 s
+  without a good reading, reads return `ETIMEDOUT`.
+- `update_interval` is now the pause between two polls.
+- DKMS gets a root-owned copy of the source instead of a link to the checkout.
+  `make install` builds for every kernel with headers and removes old versions.
+- The driver sets the default speeds when it loads, as HakoFoundry does.
+- `jumper_mode` is polled, and a change of the fan switch is logged once.
+  `pwm*` writes no longer log a warning each time.
+- Writing `default_pwm*` skips the EEPROM if the value is already there.
 
 ### Fixed
 
-- **Shunt 4 read 1 W low from about 102 W up.** The `MANUAL_OFFSETS` rows for
-  shunt 4 at 108–168 W were missing from the driver's copy of the table.
-- **Wrong offset row at exact midpoints.** Values halfway between two 12 W
-  steps rounded up; HakoFoundry rounds ties to even. Usually a 1 W difference,
-  but 12 W on shunt 3 at exactly 150 W.
+- A fan command the board never confirmed was reported as done. It is now sent
+  again once, and then fails with `ETIMEDOUT`.
+- A late reply could be taken for the answer to the next command, showing power
+  values as fan speeds, and stay one behind.
+- USB receive errors were retried in a tight loop, a stalled endpoint was never
+  cleared, and one failed restart left the driver deaf until it was reloaded.
+- After system sleep, setting one row put the other two at their defaults.
+- A real Arduino Leonardo lost its `/dev/ttyACM*` for good.
+- HW 2.2 / 2.3: shunt 4 read 1 W low from about 102 W up, because rows were
+  missing from the offsets table, and values halfway between two 12 W steps
+  used the wrong row (12 W off on shunt 3 at exactly 150 W). The note below
+  that the table matched HakoFoundry "byte-for-byte" was wrong.
 
-### Corrected
+### Added
 
-- The 0.3.0 note below that the offsets table matched HakoFoundry
-  "byte-for-byte" was wrong: the shunt 4 rows above were missing.
+- Tests: the power calibration against 1,600 results from HakoFoundry's code,
+  and the driver in a VM against a simulated board. Both run in CI, along with
+  builds on Linux 6.6 and newer.
+
+### Removed
+
+- The kernel-tree documentation and `MAINTAINERS` entry. Getting the driver
+  into the kernel is no longer a goal.
 
 ## [0.3.0] — 2026-05-28
 

@@ -4,64 +4,30 @@ Guidance for Claude Code when working in this repo.
 
 ## What this is
 
-A Linux kernel `hwmon` driver for the HakoForge Hako-Core Powerboard (USB CDC ACM, VID/PID `2341:8036`). v0.2 (current shipped version) exposes 3× PWM (RW), 3× tach (R), 4× shunt wattage (R, with HW-rev-aware linear + HW 2.2/2.3 multivariate calibration), `default_pwm[1-3]` (RW EEPROM defaults), and device metadata (`hardware_revision`, `firmware_version`, `location`, `jumper_mode`, `update_interval`). Packaged as DKMS with a udev auto-rebind rule. Eventual upstream submission is a stretch goal.
+A Linux kernel `hwmon` driver for the HakoForge Hako-Core Powerboard (USB CDC ACM, VID/PID `2341:8036`), packaged with DKMS and a udev rule. Getting it into the kernel tree is not a goal.
 
-**`PLAN.md` is the authoritative design doc.** Read it before starting any non-trivial task — it covers protocol facts, USB binding strategy, sysfs attribute map, file layout, implementation order, and verification.
+**Read `docs/design.md` first:** the protocol, the differences between revisions and the reason for each decision. `docs/reference.md` is for users.
 
 ## License — non-negotiable
 
 GPL-2.0-or-later. Per-file SPDX `// SPDX-License-Identifier: GPL-2.0-or-later`. C source uses `MODULE_LICENSE("GPL v2")` (kernel's recognized string for GPL-2.0-compatible). Do **not** switch to GPL-3.0 — kernel modules must be GPL-2.0-compatible to resolve `EXPORT_SYMBOL_GPL` symbols (every hwmon/USB API the driver needs). The `LICENSE` file holds canonical GPLv2 text on purpose.
 
-## Build & test environment
+## Build and test
 
-Kernel modules don't build on macOS. Build and test on a Linux box with the powerboard physically attached, kernel headers installed under `/lib/modules/$(uname -r)/build`, and `dkms` available.
+- `test/run_power_test.sh` - power calibration, any OS.
+- `test/vm/run.sh` - builds the driver and runs it in a VM against a simulated board (`test/vm/fakeboard.c`). Needs Docker, works on macOS, takes a minute. **Run it for every driver change**, and add a check to `test/vm/init` for every bug fixed: the simulated board can lose, delay and fail replies.
+- CI also builds on Linux 6.6 with warnings as errors.
+- On a machine with a board: `sudo make install`, stop the fan controller, reload the module, start it again, `sudo test/sanity_check.py`.
 
-Typical dev loop with this repo cloned on the test box:
+## Conventions
 
-```sh
-git pull
-sudo make install        # udev rule + DKMS register/build/install
-sudo make dkms-install   # rebuild from src/ after source changes
-```
-
-For a quick out-of-tree rebuild without DKMS:
-
-```sh
-sudo rmmod hako_powerboard
-make module
-sudo insmod src/hako_powerboard.ko
-```
-
-The udev rebind rule triggers on cdc_acm bind events but does not interfere with `insmod`/`rmmod` cycles on a device already bound to the driver.
-
-## Code conventions
-
-- Single C file at `src/hako_powerboard.c`, ~600–800 LOC target
-- Modern hwmon API: `hwmon_chip_info` + `hwmon_channel_info`, not legacy `SENSOR_DEVICE_ATTR` macros
-- Reference drivers: `drivers/hwmon/aquacomputer_d5next.c` (chip_info layout), `drivers/hwmon/corsair-psu.c` (request/response with jiffies-based staleness cache)
-- PWM writes use the `U:` command (volatile), never `F:` (EEPROM) — `fancontrol`-driven per-second writes would wear out EEPROM
-- Driver canonicalizes `jumper_mode` sysfs attr to "1 = firmware/powerboard active" regardless of HW revision; HW 2.5 has inverted polarity in the wire protocol (see PLAN.md quirks)
-
-## General gotchas
-
+- Linux 6.6 is the oldest supported kernel. No compatibility code for older ones.
+- `src/hako_power.c` has no hardware access, so that it can be tested in userspace. Keep it that way.
+- Live speeds go through `U:`, never `F:`: that wears out the EEPROM.
+- Everything sent to the board goes through `hako_transact()` with `xfer_lock` held.
+- Readers must not take `xfer_lock`: `T:` holds it for a second.
+- The version is in `dkms.conf` and `MODULE_VERSION`; change both.
 - `.mcp.json` is gitignored. Do not commit it.
-- The board enumerates as a generic Arduino Leonardo with no unique `iSerial`. The driver discriminates from real Leonardos by sending `V:` in `probe()` and returning `-ENODEV` on parse failure so `cdc_acm` gets the device back.
-
-## Driver implementation gotchas (lessons learned)
-
-- **DMA-safe TX scratch buffer.** `usb_bulk_msg` warns ("transfer buffer is on stack" from `usb_hcd_map_urb_for_dma`) and can hang/taint the kernel if you pass a stack-allocated buffer. The PWM-write path builds a string into a per-device scratch buffer allocated via `devm_kzalloc` in probe and memcpy'd into before the bulk transfer. Apply this pattern to any future TX path.
-- **`F:` writes EEPROM AND side-effects live PWM** — firmware behavior, not a driver choice. The driver works around it with a snapshot+replay pattern: snapshot live cache, send `F:`, send `U:` with the snapshot to restore live PWM. ~300 ms fan dip during the F:→U: window. FW 2.2 inversion applies only to `U:`, never `F:`.
-- **`P:` returns the EEPROM-stored PWM, not the live PWM.** After a `U:` write, the driver's cache becomes authoritative for `pwm[N]` reads — without that, `cat pwm1` post-write returns the stale EEPROM value.
-- **`soft_unbind = 1` is required** on the `usb_driver` struct so the disconnect-time safety push (read EEPROM defaults, write them via `U:`) actually completes. Without it, the USB core terminates URBs and disables endpoints before `disconnect()` runs and the final round-trip fails with `-ENOENT`. On true unplug (`USB_STATE_NOTATTACHED`) the core ignores the hint and the safety push fails fast — fine, device is gone anyway.
-- **Firmware has no comms-loss watchdog and no shutdown-time fallback.** Empirically tested: the board holds the last `U:` value through DTR drop. EEPROM `P:` defaults only apply on a power cycle. So fan policy must include "what happens on rmmod/crash". The driver's safety push handles graceful unload; kernel-panic / hard-crash leaves fans wherever last set (userspace problem).
-- **Rmmod → cdc_acm bind race.** Manually rebinding cdc_acm immediately after `rmmod hako_powerboard` can race — the bind tries before USB disconnect propagates. If you script this kind of toggle, sleep ~1 s between rmmod and the cdc_acm bind.
-
-## Hardware quirks worth remembering
-
-- **Per-row tach, not per-port.** Each fan wall has multiple physical 4-pin headers wired in parallel for PWM/12V/GND, but only the *first* header per row has its tach line wired back to the firmware. A 4-pin fan on header 2/3 will respond to PWM but report 0 RPM. See `Documentation/hako-powerboard.rst` troubleshooting section.
-- **Pin↔row swap on the wire.** All HW revs use command parameter order `row2, row3, row1` (pin↔row swap). The driver exposes row order externally; conversion happens internally.
-- **HW 2.5 jumper polarity is inverted** vs older revs — `J:=1` = firmware-active on 2.5, `J:=0` = firmware-active on pre-2.5. Driver canonicalizes `jumper_mode` sysfs attr to "1 = firmware-active" regardless of rev. The `HAKO_Q_J_INVERT_PRE25` quirk bit is set on pre-2.5 (action-oriented direction).
-- **FW 2.2: `U:` payload is `100 - row`** per channel. **FW 2.3: `P:` response is `255 - x`** per channel. Both handled at parse/format time inside the driver.
 
 ## fan2go integration notes (if you choose to use fan2go for fan control)
 

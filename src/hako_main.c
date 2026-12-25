@@ -948,4 +948,4 @@ module_usb_driver(hako_driver);
 MODULE_AUTHOR("Scott Shanafelt <sgshanaf@gmail.com>");
 MODULE_DESCRIPTION("hwmon driver for HakoForge Hako-Core Powerboard");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("0.3.1");
+MODULE_VERSION("0.4.0");

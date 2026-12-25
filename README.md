@@ -8,11 +8,11 @@ This driver replaces the daemon at the kernel boundary. Fan policy stays in user
 
 ## Status
 
-**v0.3.0 — feature-complete, DKMS-packaged, tested on real hardware.** Fan tach (R), PWM (RW), 4× shunt wattage (R), EEPROM-default PWM (RW), and device-metadata attributes. v0.3.0 is a reliability and cleanup release — no ABI or feature changes from v0.2.0 (query/response cross-talk fixes, locking cleanup, and added sanity tests); see `CHANGELOG.md`. Builds and run-tested through **Linux 7.0** (DKMS rebuilds cleanly across kernel upgrades with no source changes). Eventual upstream submission to `linux-hwmon` is a longer-term goal; for now distribution is via DKMS.
+**v0.4.0.** Fan tach, PWM, power through four shunts, and the board's stored default speeds. Tested on hardware revision 2.5; the other revisions follow HakoFoundry's code. See [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Compatibility
 
-- **Kernel**: Linux 5.10 or newer (uses the modern `hwmon_chip_info` API). Built and run-tested through Linux 7.0; DKMS rebuilds cleanly across kernel upgrades with no source changes.
+- **Kernel**: Linux 6.6 or newer.
 - **Hardware**: Hako-Core Powerboard hardware revisions 2.0, 2.1, 2.2, 2.3, 2.4, 2.5 — per-rev quirks and wattage calibration auto-detected from the board's `V:` query at probe time. Read your revision after install from `/sys/bus/usb/devices/<bus>-<port>:1.1/hardware_revision`, or check via HakoFoundry before switching over.
 - **Distros**: any with DKMS — Debian/Ubuntu, Fedora, Arch, openSUSE, etc.
 
@@ -36,7 +36,9 @@ sudo make install
 This does two things:
 
 1. Installs the udev rule (`/etc/udev/rules.d/99-hako-powerboard.rules`) that rebinds the powerboard's CDC Data interface from `cdc_acm` to `hako_powerboard` whenever it appears.
-2. Registers the module with DKMS, builds it against your running kernel, and installs it. DKMS will rebuild automatically on future kernel upgrades.
+2. Copies the source to `/usr/src/hako-powerboard-<version>`, then builds and installs it through DKMS for every kernel that has headers. DKMS rebuilds it on kernel upgrades.
+
+**Updating:** `git pull && sudo make install`. This also removes older versions. Up to v0.3.x, DKMS built from your checkout, so don't leave it at a bare `git pull` when coming from one of those.
 
 After install, the driver claims the device at boot and on hotplug.
 
@@ -65,7 +67,7 @@ pwm2:              0%  (mode = pwm)  MANUAL CONTROL
 pwm3:             64%  (mode = pwm)  MANUAL CONTROL
 ```
 
-If `sensors` doesn't list `hako_powerboard`, see the [Troubleshooting section in the full reference](Documentation/hako-powerboard.rst#troubleshooting).
+If `sensors` doesn't list `hako_powerboard`, see the [troubleshooting section](docs/reference.md#troubleshooting).
 
 ## Use
 
@@ -114,7 +116,7 @@ sudo pwmconfig                       # interactive — discovers fans/PWMs, writ
 sudo systemctl enable --now fancontrol
 ```
 
-`pwmconfig` will detect the powerboard's PWM/tach pairs and let you map temperature sources to fan curves. A minimal `/etc/fancontrol` skeleton is in [`Documentation/hako-powerboard.rst`](Documentation/hako-powerboard.rst#sample-output).
+`pwmconfig` will detect the powerboard's PWM/tach pairs and let you map temperature sources to fan curves. A minimal `/etc/fancontrol` skeleton is in [`docs/reference.md`](docs/reference.md#sample-etcfancontrol).
 
 ### fan2go
 
@@ -135,15 +137,19 @@ Removes the udev rule and unregisters/uninstalls the DKMS module. After uninstal
 
 - **One tach line per row.** Each fan wall on the powerboard exposes multiple physical 4-pin headers wired in parallel for PWM/12V/GND, but only the first physical header per row has its tach line connected back to the firmware. A 4-pin fan plugged into a non-master header will spin correctly under PWM control but always report 0 RPM. If `fan[N]_input` reads 0 with the fan visibly spinning, try moving it to the first header on that row.
 
-- **Jumper position matters.** The board has a physical jumper that selects fan ownership. With the jumper in the motherboard position, the chassis 4-pin PWM passthrough drives fans directly and `pwm[N]` writes are silently swallowed. The driver emits a rate-limited `dmesg` warning in that case. Read `/sys/bus/usb/devices/.../jumper_mode` to check (`1` = firmware/powerboard owns PWM, `0` = motherboard owns PWM, canonicalized across hardware revisions).
+- **The fan switch matters.** In the MOBO position the motherboard's fan header drives the fans and `pwm[N]` writes do nothing. The driver logs when the switch changes, and `jumper_mode` shows it (`1` = powerboard, `0` = motherboard).
 
-- **Generic Arduino Leonardo VID:PID.** The board enumerates as `2341:8036` with no unique iSerial. The driver matches that VID:PID and discriminates Hako boards by sending `V:` in `probe()`; on parse failure it returns `-ENODEV` so `cdc_acm` gets the device back. If you have a real Arduino Leonardo on the same host, expect a brief (~1 s) delay in its `/dev/ttyACM*` appearing.
+- **It looks like an Arduino Leonardo.** The board has the same USB IDs. If you also use a real Leonardo, its `/dev/ttyACM*` appears a few seconds late, because the driver first checks whether it is a powerboard.
 
 ## More
 
-- **Full sysfs reference**, hardware-revision matrix, sample output, sample `/etc/fancontrol`, troubleshooting, suspend/resume behavior: [`Documentation/hako-powerboard.rst`](Documentation/hako-powerboard.rst).
-- **Design notes and wire protocol**: [`PLAN.md`](PLAN.md).
+- **All sysfs files, troubleshooting**: [`docs/reference.md`](docs/reference.md).
+- **Wire protocol, design decisions**: [`docs/design.md`](docs/design.md).
 - **Changelog**: [`CHANGELOG.md`](CHANGELOG.md).
+
+## Testing
+
+`test/run_power_test.sh` checks the power calibration against HakoFoundry's results. `test/vm/run.sh` runs the driver in a VM against a simulated board, in about a minute; it needs only Docker and works on macOS. With a real board, `sudo test/sanity_check.py`.
 
 ## Issues / contributing
 
