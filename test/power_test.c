@@ -11,8 +11,8 @@
 int main(int argc, char **argv)
 {
 	FILE *f = argc > 1 ? fopen(argv[1], "r") : NULL;
-	long raw[4], want[4], got[4];
-	int maj, min, line = 0, bad = 0, i;
+	long want[4], got[4];
+	int raw[4], maj, min, line = 0, bad = 0, i;
 	char buf[256];
 
 	if (!f) {
@@ -23,7 +23,7 @@ int main(int argc, char **argv)
 		line++;
 		if (buf[0] == '#')
 			continue;
-		if (sscanf(buf, "%d,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld",
+		if (sscanf(buf, "%d,%d,%d,%d,%d,%d,%ld,%ld,%ld,%ld",
 			   &maj, &min, &raw[0], &raw[1], &raw[2], &raw[3],
 			   &want[0], &want[1], &want[2], &want[3]) != 10) {
 			fprintf(stderr, "line %d: malformed\n", line);
@@ -34,7 +34,7 @@ int main(int argc, char **argv)
 			/* the linear calibrations truncate to a whole microwatt */
 			if (labs(got[i] - want[i]) <= 1)
 				continue;
-			printf("line %d: HW %d.%d shunt %d raw %ld: got %ld uW, want %ld uW\n",
+			printf("line %d: HW %d.%d shunt %d raw %d: got %ld uW, want %ld uW\n",
 			       line, maj, min, i + 1, raw[i], got[i], want[i]);
 			bad++;
 		}

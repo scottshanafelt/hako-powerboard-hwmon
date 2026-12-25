@@ -11,7 +11,7 @@
  * calibration for the given hardware revision.
  */
 void hako_power_from_raw(u8 hw_major, u8 hw_minor,
-			 const long raw[HAKO_POWER_NUM_CHAN],
+			 const int raw[HAKO_POWER_NUM_CHAN],
 			 long uw[HAKO_POWER_NUM_CHAN]);
 
 #endif

@@ -106,7 +106,7 @@ static u64 hako_div_round_even(u64 n, u64 d)
 	return q;
 }
 
-static void hako_power_regression(const long raw[HAKO_POWER_NUM_CHAN],
+static void hako_power_regression(const int raw[HAKO_POWER_NUM_CHAN],
 				  long uw[HAKO_POWER_NUM_CHAN])
 {
 	const s64 f[] = {
@@ -142,7 +142,7 @@ static void hako_power_regression(const long raw[HAKO_POWER_NUM_CHAN],
 		uw[i] = watts[i] > 0 ? watts[i] * 1000000L : 0;
 }
 
-static long hako_power_linear(long raw, const struct hako_power_cal *cal)
+static long hako_power_linear(int raw, const struct hako_power_cal *cal)
 {
 	if (raw <= 0)
 		return 0;
@@ -151,7 +151,7 @@ static long hako_power_linear(long raw, const struct hako_power_cal *cal)
 }
 
 void hako_power_from_raw(u8 hw_major, u8 hw_minor,
-			 const long raw[HAKO_POWER_NUM_CHAN],
+			 const int raw[HAKO_POWER_NUM_CHAN],
 			 long uw[HAKO_POWER_NUM_CHAN])
 {
 	const struct hako_power_cal *cal = &hako_cal_2_4;

@@ -11,6 +11,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/cleanup.h>
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/errno.h>
@@ -22,6 +23,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/usb.h>
 #include <linux/usb/cdc.h>
@@ -35,9 +37,9 @@
 
 #define HAKO_RX_BUF_SZ		64
 #define HAKO_TX_BUF_SZ		64
-#define HAKO_LINE_BUF_SZ	128
-#define HAKO_RESP_BUF_SZ	128
-#define HAKO_QUERY_TMO_MS	2000
+#define HAKO_LINE_SZ		64
+#define HAKO_REPLY_TMO_MS	2000	/* T: takes the board a full second */
+#define HAKO_QUIET_MS		1500	/* longer than any reply takes */
 
 /* fw_quirks bits, set at probe based on V: response */
 #define HAKO_Q_FW22_U_INVERT	BIT(0)	/* FW 2.2: U: payload is 100 - row */
@@ -75,15 +77,18 @@ struct hako_data {
 	 */
 	char *tx_buf;
 
-	/* line assembly state, written from rx complete (atomic ctx) */
-	char line_buf[HAKO_LINE_BUF_SZ];
-	size_t line_len;
+	struct mutex xfer_lock;		/* one command on the wire at a time */
 
-	/* response handoff to query waiter */
-	struct mutex xfer_lock;
-	struct completion resp_done;
-	char resp_buf[HAKO_RESP_BUF_SZ];
-	size_t resp_len;
+	/*
+	 * The reply to the command in progress. rx_lock guards these; once
+	 * reply_done fires, line belongs to the holder of xfer_lock.
+	 */
+	spinlock_t rx_lock;
+	bool awaiting;
+	char line[HAKO_LINE_SZ];
+	size_t line_len;
+	struct completion reply_done;
+	bool out_of_step;	/* a reply may still be on its way; xfer_lock */
 
 	/* CDC Communications interface number, for SET_CONTROL_LINE_STATE */
 	u8 ctrl_ifnum;
@@ -161,13 +166,31 @@ static int hako_set_control_line(struct hako_data *data, u16 state)
 			       msecs_to_jiffies(1000));
 }
 
+/* Collect one reply line. Anything that arrives unasked for is dropped. */
+static void hako_rx_byte(struct hako_data *data, char c)
+{
+	if (!data->awaiting || c == '\r')
+		return;
+
+	if (c != '\n') {
+		/* an overlong line is cut short, which the parsers reject */
+		if (data->line_len < HAKO_LINE_SZ - 1)
+			data->line[data->line_len++] = c;
+		return;
+	}
+
+	data->line[data->line_len] = '\0';
+	data->awaiting = false;
+	complete(&data->reply_done);
+}
+
 static void hako_rx_complete(struct urb *urb)
 {
 	struct hako_data *data = urb->context;
-	int status = urb->status;
+	unsigned long flags;
 	int i;
 
-	switch (status) {
+	switch (urb->status) {
 	case 0:
 		break;
 	case -ECONNRESET:
@@ -176,37 +199,14 @@ static void hako_rx_complete(struct urb *urb)
 		/* device gone or unbinding; do not resubmit */
 		return;
 	default:
-		dev_dbg(&data->intf->dev, "rx urb status %d\n", status);
+		dev_dbg(&data->intf->dev, "rx urb status %d\n", urb->status);
 		goto resubmit;
 	}
 
-	for (i = 0; i < urb->actual_length; i++) {
-		u8 c = data->rx_buf[i];
-
-		if (c == '\r')
-			continue;
-
-		if (c == '\n') {
-			size_t n = min_t(size_t, data->line_len,
-					 HAKO_RESP_BUF_SZ - 1);
-
-			memcpy(data->resp_buf, data->line_buf, n);
-			data->resp_buf[n] = '\0';
-			data->resp_len = n;
-			data->line_len = 0;
-			complete(&data->resp_done);
-			continue;
-		}
-
-		if (data->line_len < HAKO_LINE_BUF_SZ - 1) {
-			data->line_buf[data->line_len++] = c;
-		} else {
-			/* overrun — drop the line, keep scanning for '\n' */
-			data->line_len = 0;
-			dev_warn_ratelimited(&data->intf->dev,
-					     "rx line overrun, discarding\n");
-		}
-	}
+	spin_lock_irqsave(&data->rx_lock, flags);
+	for (i = 0; i < urb->actual_length; i++)
+		hako_rx_byte(data, data->rx_buf[i]);
+	spin_unlock_irqrestore(&data->rx_lock, flags);
 
 resubmit:
 	if (usb_submit_urb(urb, GFP_ATOMIC))
@@ -233,7 +233,7 @@ static int hako_send_cmd(struct hako_data *data, const char *cmd)
 	ret = usb_bulk_msg(data->udev,
 			   usb_sndbulkpipe(data->udev, data->ep_out),
 			   data->tx_buf, len, &actual,
-			   msecs_to_jiffies(HAKO_QUERY_TMO_MS));
+			   msecs_to_jiffies(HAKO_REPLY_TMO_MS));
 	if (ret) {
 		dev_dbg(&data->intf->dev, "tx '%s' failed: %d\n", cmd, ret);
 		return ret;
@@ -243,70 +243,104 @@ static int hako_send_cmd(struct hako_data *data, const char *cmd)
 	return 0;
 }
 
-/*
- * Caller must hold xfer_lock. timeout_ms governs how long to wait for the
- * response. Pass resp=NULL to discard the body (set commands like U:).
- */
-static int hako_query_locked(struct hako_data *data, const char *cmd,
-			     char *resp, size_t resp_sz, int timeout_ms)
+static void hako_expect_reply(struct hako_data *data)
 {
-	unsigned long left;
-	int ret;
-
-	/*
-	 * Discard a completion left over from a previously timed-out query
-	 * whose response arrived late during the idle gap between commands, so
-	 * it can't satisfy this wait with the wrong command's reply. Draining
-	 * via try_wait_for_completion() (which takes the completion's wait.lock)
-	 * also avoids racing rx_complete's complete() against the unlocked
-	 * store in reinit_completion(). Note: a reply that arrives *during* the
-	 * wait below still can't be distinguished — the text protocol carries no
-	 * sequence tag — but xfer_lock serialization plus this drain make that
-	 * window very narrow.
-	 */
-	while (try_wait_for_completion(&data->resp_done))
-		;
-	reinit_completion(&data->resp_done);
-	/* drop any stale partial line from a previous failed/aborted xfer */
+	spin_lock_irq(&data->rx_lock);
 	data->line_len = 0;
-
-	ret = hako_send_cmd(data, cmd);
-	if (ret)
-		return ret;
-
-	left = wait_for_completion_timeout(&data->resp_done,
-					   msecs_to_jiffies(timeout_ms));
-	if (!left)
-		return -ETIMEDOUT;
-
-	if (!resp)
-		return 0;
-
-	if (data->resp_len >= resp_sz)
-		return -EOVERFLOW;
-	memcpy(resp, data->resp_buf, data->resp_len);
-	resp[data->resp_len] = '\0';
-	return data->resp_len;
+	data->awaiting = true;
+	reinit_completion(&data->reply_done);
+	spin_unlock_irq(&data->rx_lock);
 }
 
-static int hako_query(struct hako_data *data, const char *cmd,
-		      char *resp, size_t resp_sz)
+static bool hako_wait_reply(struct hako_data *data, unsigned int timeout_ms)
+{
+	if (wait_for_completion_timeout(&data->reply_done,
+					msecs_to_jiffies(timeout_ms)))
+		return true;
+
+	spin_lock_irq(&data->rx_lock);
+	data->awaiting = false;
+	spin_unlock_irq(&data->rx_lock);
+	return false;
+}
+
+/*
+ * Replies carry no tag saying which command they answer. After a timeout or a
+ * reply that made no sense, one may still be on its way, and reading it as the
+ * answer to the next command would put every later answer one behind. Let the
+ * line go quiet before sending anything else.
+ */
+static void hako_get_in_step(struct hako_data *data)
+{
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		hako_expect_reply(data);
+		if (!hako_wait_reply(data, HAKO_QUIET_MS))
+			break;
+		dev_dbg(&data->intf->dev, "dropped late reply '%s'\n",
+			data->line);
+	}
+	data->out_of_step = false;
+}
+
+/* Send a command and wait for its reply, which is left in data->line. */
+static int hako_transact(struct hako_data *data, const char *cmd)
 {
 	int ret;
 
-	mutex_lock(&data->xfer_lock);
-	ret = hako_query_locked(data, cmd, resp, resp_sz, HAKO_QUERY_TMO_MS);
-	mutex_unlock(&data->xfer_lock);
+	lockdep_assert_held(&data->xfer_lock);
+
+	if (data->out_of_step)
+		hako_get_in_step(data);
+
+	hako_expect_reply(data);
+	ret = hako_send_cmd(data, cmd);
+	if (!ret && !hako_wait_reply(data, HAKO_REPLY_TMO_MS))
+		ret = -ETIMEDOUT;
+	if (ret)
+		data->out_of_step = true;
 	return ret;
 }
 
-static int hako_parse_v(struct hako_data *data, const char *resp)
+/* The reply was not in the format this command gets, so it answers another. */
+static int hako_bad_reply(struct hako_data *data, const char *cmd)
+{
+	dev_dbg(&data->intf->dev, "unexpected reply '%s' to %s", data->line,
+		cmd);
+	data->out_of_step = true;
+	return -EPROTO;
+}
+
+/* Send a command whose reply is exactly three or four integers. */
+static int hako_query_ints(struct hako_data *data, const char *cmd,
+			   int *val, int count)
+{
+	int n, end = 0;
+	int ret;
+
+	ret = hako_transact(data, cmd);
+	if (ret)
+		return ret;
+
+	if (count == 3)
+		n = sscanf(data->line, "%d,%d,%d%n",
+			   &val[0], &val[1], &val[2], &end);
+	else
+		n = sscanf(data->line, "%d,%d,%d,%d%n",
+			   &val[0], &val[1], &val[2], &val[3], &end);
+	if (n != count || data->line[end])
+		return hako_bad_reply(data, cmd);
+	return 0;
+}
+
+static int hako_parse_v(struct hako_data *data)
 {
 	unsigned int hwm, hwn, fwm, fwn, loc;
 	int n;
 
 	/* expect "<hw_major>.<hw_minor>,<fw_major>.<fw_minor>,<location>" */
-	n = sscanf(resp, "%u.%u,%u.%u,%u", &hwm, &hwn, &fwm, &fwn, &loc);
+	n = sscanf(data->line, "%u.%u,%u.%u,%u", &hwm, &hwn, &fwm, &fwn, &loc);
 	if (n != 5)
 		return -ENODEV;
 	if (hwm > 9 || hwn > 9 || fwm > 9 || fwn > 9)
@@ -330,13 +364,6 @@ static int hako_parse_v(struct hako_data *data, const char *resp)
 	return 0;
 }
 
-static int hako_parse_3ints(const char *resp, long *out)
-{
-	int n = sscanf(resp, "%ld,%ld,%ld", &out[0], &out[1], &out[2]);
-
-	return n == 3 ? 0 : -EINVAL;
-}
-
 /*
  * Read EEPROM-stored PWM via P:, in row order, 0-255. Response is in pin
  * order; per HakoFoundry powerboard.py the pin->row mapping is
@@ -345,16 +372,12 @@ static int hako_parse_3ints(const char *resp, long *out)
  */
 static int hako_query_eeprom_pwm_locked(struct hako_data *data, long *vals)
 {
-	char resp[HAKO_RESP_BUF_SZ];
-	long raw[HAKO_NUM_CHAN];
+	int raw[HAKO_NUM_CHAN];
 	int ret;
 
-	ret = hako_query_locked(data, "P:\n", resp, sizeof(resp),
-				HAKO_QUERY_TMO_MS);
-	if (ret < 0)
+	ret = hako_query_ints(data, "P:\n", raw, HAKO_NUM_CHAN);
+	if (ret)
 		return ret;
-	if (hako_parse_3ints(resp, raw))
-		return -EINVAL;
 
 	if (data->fw_quirks & HAKO_Q_FW23_P_INVERT) {
 		raw[0] = 255 - raw[0];
@@ -425,7 +448,7 @@ static int hako_send_pwm_cmd_locked(struct hako_data *data, char cmd_letter,
 	scnprintf(cmd, sizeof(cmd), "%c:%d,%d,%d\n",
 		  cmd_letter, pct[1], pct[2], pct[0]);
 
-	ret = hako_query_locked(data, cmd, NULL, 0, 500);
+	ret = hako_transact(data, cmd);
 	return (ret == -ETIMEDOUT) ? 0 : ret;
 }
 
@@ -538,8 +561,7 @@ static int hako_get_default_pwm(struct hako_data *data, int channel, long *out)
  */
 static int hako_refresh_fan(struct hako_data *data)
 {
-	char resp[HAKO_RESP_BUF_SZ];
-	long raw[HAKO_NUM_CHAN];
+	int raw[HAKO_NUM_CHAN];
 	int ret = 0, i;
 
 	mutex_lock(&data->xfer_lock);
@@ -548,17 +570,12 @@ static int hako_refresh_fan(struct hako_data *data)
 	    time_before(jiffies, data->fan_cache.last_jiffies + data->cache_ttl))
 		goto out;
 
-	ret = hako_query_locked(data, "T:\n", resp, sizeof(resp),
-				HAKO_QUERY_TMO_MS);
-	if (ret < 0)
+	ret = hako_query_ints(data, "T:\n", raw, HAKO_NUM_CHAN);
+	if (ret)
 		goto out;
-	if (hako_parse_3ints(resp, raw)) {
-		ret = -EINVAL;
-		goto out;
-	}
 
 	for (i = 0; i < HAKO_NUM_CHAN; i++)
-		data->fan_cache.val[i] = max_t(long, raw[i], 0) * 30;
+		data->fan_cache.val[i] = max(raw[i], 0) * 30;
 	data->fan_cache.last_jiffies = jiffies;
 	data->fan_cache.valid = true;
 	ret = 0;
@@ -567,22 +584,13 @@ out:
 	return ret;
 }
 
-static int hako_parse_4sints(const char *resp, long *out)
-{
-	int n = sscanf(resp, "%ld,%ld,%ld,%ld",
-		       &out[0], &out[1], &out[2], &out[3]);
-
-	return n == 4 ? 0 : -EINVAL;
-}
-
 /*
  * W: response is 4 signed ADC ints; we cache microwatts in shunt order.
  * Staleness check and cache update run under xfer_lock (see hako_refresh_fan).
  */
 static int hako_refresh_power(struct hako_data *data)
 {
-	char resp[HAKO_RESP_BUF_SZ];
-	long raw[HAKO_POWER_NUM_CHAN];
+	int raw[HAKO_POWER_NUM_CHAN];
 	int ret = 0;
 
 	mutex_lock(&data->xfer_lock);
@@ -591,14 +599,9 @@ static int hako_refresh_power(struct hako_data *data)
 	    time_before(jiffies, data->power_cache.last_jiffies + data->cache_ttl))
 		goto out;
 
-	ret = hako_query_locked(data, "W:\n", resp, sizeof(resp),
-				HAKO_QUERY_TMO_MS);
-	if (ret < 0)
+	ret = hako_query_ints(data, "W:\n", raw, HAKO_POWER_NUM_CHAN);
+	if (ret)
 		goto out;
-	if (hako_parse_4sints(resp, raw)) {
-		ret = -EINVAL;
-		goto out;
-	}
 
 	hako_power_from_raw(data->hw_major, data->hw_minor, raw,
 			    data->power_cache.val);
@@ -847,15 +850,16 @@ static DEVICE_ATTR_RO(location);
  */
 static int hako_query_jumper(struct hako_data *data, bool *fw_active)
 {
-	char resp[HAKO_RESP_BUF_SZ];
 	unsigned int wire;
 	int ret;
 
-	ret = hako_query(data, "J:\n", resp, sizeof(resp));
-	if (ret < 0)
+	guard(mutex)(&data->xfer_lock);
+
+	ret = hako_transact(data, "J:\n");
+	if (ret)
 		return ret;
-	if (kstrtouint(resp, 10, &wire) || wire > 1)
-		return -EIO;
+	if (kstrtouint(data->line, 10, &wire) || wire > 1)
+		return hako_bad_reply(data, "J:\n");
 
 	if (data->fw_quirks & HAKO_Q_J_INVERT_PRE25)
 		wire = !wire;
@@ -955,7 +959,6 @@ static int hako_probe(struct usb_interface *intf,
 	struct usb_device *udev = interface_to_usbdev(intf);
 	struct usb_endpoint_descriptor *ep_in, *ep_out;
 	struct hako_data *data;
-	char resp[HAKO_RESP_BUF_SZ];
 	int ret;
 
 	/*
@@ -974,7 +977,8 @@ static int hako_probe(struct usb_interface *intf,
 	data->udev = usb_get_dev(udev);
 	data->intf = intf;
 	mutex_init(&data->xfer_lock);
-	init_completion(&data->resp_done);
+	spin_lock_init(&data->rx_lock);
+	init_completion(&data->reply_done);
 	data->cache_ttl = HAKO_CACHE_TTL_DEFAULT;
 
 	ret = usb_find_common_endpoints(intf->cur_altsetting,
@@ -1036,18 +1040,15 @@ static int hako_probe(struct usb_interface *intf,
 	msleep(100);
 
 	/* probe-time discrimination: send V:, parse response */
-	ret = hako_query(data, "V:\n", resp, sizeof(resp));
-	if (ret < 0) {
-		dev_dbg(&intf->dev,
-			"V: query failed: %d (not a Hako board?)\n", ret);
-		ret = -ENODEV;
-		goto err_kill_urb;
-	}
-
-	ret = hako_parse_v(data, resp);
+	mutex_lock(&data->xfer_lock);
+	ret = hako_transact(data, "V:\n");
+	if (!ret)
+		ret = hako_parse_v(data);
+	mutex_unlock(&data->xfer_lock);
 	if (ret) {
-		dev_dbg(&intf->dev,
-			"V: parse failed for '%s' (not a Hako board)\n", resp);
+		dev_dbg(&intf->dev, "no usable V: reply (not a Hako board?): %d\n",
+			ret);
+		ret = -ENODEV;
 		goto err_kill_urb;
 	}
 
