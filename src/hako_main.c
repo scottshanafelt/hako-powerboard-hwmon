@@ -444,38 +444,6 @@ static int hako_query_eeprom_pwm_locked(struct hako_data *data, long *vals)
 }
 
 /*
- * Seed the live PWM cache from the EEPROM at first read. P: returns the
- * EEPROM value, not the live U:-set value, so the cache becomes authoritative
- * after our first U: write — we never re-query P: for the live read path.
- * Caller must hold xfer_lock.
- */
-static int hako_refresh_pwm_locked(struct hako_data *data)
-{
-	int ret;
-
-	if (data->pwm_cache.valid)
-		return 0;
-
-	ret = hako_query_eeprom_pwm_locked(data, data->pwm_cache.val);
-	if (ret)
-		return ret;
-
-	data->pwm_cache.last_jiffies = jiffies;
-	data->pwm_cache.valid = true;
-	return 0;
-}
-
-static int hako_refresh_pwm(struct hako_data *data)
-{
-	int ret;
-
-	mutex_lock(&data->xfer_lock);
-	ret = hako_refresh_pwm_locked(data);
-	mutex_unlock(&data->xfer_lock);
-	return ret;
-}
-
-/*
  * Send a U: (live) or F: (EEPROM) command with one 0-255 value per row. The
  * board confirms each with a line of text; without one, the fans may not have
  * received it.
@@ -502,10 +470,28 @@ static int hako_send_pwm(struct hako_data *data, char op,
 }
 
 /*
- * Write live PWM via U: (volatile, no EEPROM wear). Refreshes the cache
- * to fill the OTHER rows in the wire payload, substitutes the channel
- * being written, sends, and updates the cache to reflect the new live state.
+ * P: returns the EEPROM defaults and nothing returns the live PWM, so send the
+ * defaults as the live values once, at probe. From then on the cache is what
+ * the board is running, which hako_set_pwm() relies on: U: sets all three rows
+ * at once. HakoFoundry starts the same way.
  */
+static int hako_init_pwm(struct hako_data *data)
+{
+	int ret;
+
+	guard(mutex)(&data->xfer_lock);
+
+	ret = hako_query_eeprom_pwm_locked(data, data->pwm_cache.val);
+	if (!ret)
+		ret = hako_send_pwm(data, 'U', data->pwm_cache.val);
+	if (ret)
+		return ret;
+
+	data->pwm_cache.valid = true;
+	return 0;
+}
+
+/* Set one row's live PWM. U: carries all three rows and does not wear out the EEPROM. */
 static int hako_set_pwm(struct hako_data *data, int channel, long val)
 {
 	long row[HAKO_NUM_CHAN];
@@ -520,10 +506,6 @@ static int hako_set_pwm(struct hako_data *data, int channel, long val)
 
 	mutex_lock(&data->xfer_lock);
 
-	ret = hako_refresh_pwm_locked(data);
-	if (ret)
-		goto out;
-
 	for (i = 0; i < HAKO_NUM_CHAN; i++)
 		row[i] = data->pwm_cache.val[i];
 	row[channel] = val;
@@ -533,8 +515,6 @@ static int hako_set_pwm(struct hako_data *data, int channel, long val)
 		goto out;
 
 	data->pwm_cache.val[channel] = val;
-	data->pwm_cache.last_jiffies = jiffies;
-	data->pwm_cache.valid = true;
 
 out:
 	mutex_unlock(&data->xfer_lock);
@@ -563,9 +543,6 @@ static int hako_set_default_pwm(struct hako_data *data, int channel, long val)
 
 	mutex_lock(&data->xfer_lock);
 
-	ret = hako_refresh_pwm_locked(data);
-	if (ret)
-		goto out;
 	for (i = 0; i < HAKO_NUM_CHAN; i++)
 		live[i] = data->pwm_cache.val[i];
 
@@ -734,9 +711,6 @@ static int hako_read(struct device *dev, enum hwmon_sensor_types type,
 			return -EINVAL;
 		switch (attr) {
 		case hwmon_pwm_input:
-			ret = hako_refresh_pwm(data);
-			if (ret)
-				return ret;
 			*val = data->pwm_cache.val[channel];
 			return 0;
 		case hwmon_pwm_enable:
@@ -1112,6 +1086,13 @@ static int hako_probe(struct usb_interface *intf,
 	if (hako_query_jumper(data, &data->jumper_fw_active))
 		data->jumper_fw_active = true;
 
+	ret = hako_init_pwm(data);
+	if (ret) {
+		dev_err(&intf->dev, "cannot read the default fan speeds: %d\n",
+			ret);
+		goto err_kill_urb;
+	}
+
 	data->hwmon_dev = hwmon_device_register_with_info(&intf->dev,
 							  HAKO_DRV_NAME,
 							  data,
@@ -1178,26 +1159,9 @@ static void hako_disconnect(struct usb_interface *intf)
 }
 
 /*
- * Suspend/resume:
- *
- *   suspend  - kill the RX URB so the host stops polling the device while
- *              the system is asleep. Best-effort: any in-flight hako_query
- *              waiter ends up timing out at -ETIMEDOUT.
- *
- *   resume   - resubmit the RX URB, reassert DTR (the Arduino's CDC firmware
- *              treats USB suspend/resume as a DTR transition and drops
- *              incoming bytes until DTR is re-asserted), and invalidate
- *              the live caches. Userspace will reread T:/W:/P: on next
- *              hwmon poll.
- *
- *   reset_resume - same as resume; the firmware doesn't lose state across
- *                  port reset because Vbus stays applied.
- *
- * The pwm_cache is intentionally invalidated too. If the device power-
- * cycled during suspend (Vbus drop on some hosts), the firmware booted
- * back into its EEPROM defaults and our cached "last U:" is wrong. The
- * next sysfs read repopulates from P: which matches the EEPROM value =
- * current live state in that case.
+ * The board may or may not lose power while the system sleeps. If it does, it
+ * comes back at its EEPROM defaults; if not, it keeps the last live speeds.
+ * Either way, resume sends the speeds that were set before the sleep.
  */
 static int hako_suspend(struct usb_interface *intf, pm_message_t message)
 {
@@ -1233,8 +1197,11 @@ static int hako_resume(struct usb_interface *intf)
 	mutex_lock(&data->xfer_lock);
 	data->fan_cache.valid = false;
 	data->power_cache.valid = false;
-	data->pwm_cache.valid = false;
+	if (data->pwm_cache.valid)
+		ret = hako_send_pwm(data, 'U', data->pwm_cache.val);
 	mutex_unlock(&data->xfer_lock);
+	if (ret)
+		dev_warn(&intf->dev, "fan speeds not restored: %d\n", ret);
 
 	return 0;
 }
