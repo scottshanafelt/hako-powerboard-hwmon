@@ -39,7 +39,8 @@
 #define HAKO_RX_BUF_SZ		64
 #define HAKO_TX_BUF_SZ		64
 #define HAKO_LINE_SZ		64
-#define HAKO_REPLY_TMO_MS	2000	/* T: takes the board a full second */
+#define HAKO_REPLY_TMO_MS	500	/* most replies take 1 ms, W: 75 ms */
+#define HAKO_TACH_TMO_MS	2000	/* T: counts pulses for a full second */
 #define HAKO_RX_RETRY_MS	100
 #define HAKO_QUIET_MS		1500	/* longer than any reply takes */
 
@@ -326,23 +327,32 @@ static void hako_get_in_step(struct hako_data *data)
 	data->out_of_step = false;
 }
 
-/* Send a command and wait for its reply, which is left in data->line. */
+/*
+ * Send a command and wait for its reply, which is left in data->line. Every
+ * command can safely be repeated, so try twice before giving up.
+ */
 static int hako_transact(struct hako_data *data, const char *cmd)
 {
-	int ret;
+	unsigned int timeout = cmd[0] == 'T' ? HAKO_TACH_TMO_MS :
+					       HAKO_REPLY_TMO_MS;
+	int tries, ret;
 
 	lockdep_assert_held(&data->xfer_lock);
 
-	if (data->out_of_step)
-		hako_get_in_step(data);
+	for (tries = 0; tries < 2; tries++) {
+		if (data->out_of_step)
+			hako_get_in_step(data);
 
-	hako_expect_reply(data);
-	ret = hako_send_cmd(data, cmd);
-	if (!ret && !hako_wait_reply(data, HAKO_REPLY_TMO_MS))
-		ret = -ETIMEDOUT;
-	if (ret)
+		hako_expect_reply(data);
+		ret = hako_send_cmd(data, cmd);
+		if (!ret && hako_wait_reply(data, timeout))
+			return 0;
+
 		data->out_of_step = true;
-	return ret;
+		if (ret && ret != -ETIMEDOUT)
+			return ret;
+	}
+	return -ETIMEDOUT;
 }
 
 /* The reply was not in the format this command gets, so it answers another. */
@@ -468,7 +478,7 @@ static int hako_refresh_pwm(struct hako_data *data)
 /*
  * Send a U: (live) or F: (EEPROM) command with one 0-255 value per row. The
  * board confirms each with a line of text; without one, the fans may not have
- * received it. Sending it again is harmless, so try twice before giving up.
+ * received it.
  *
  * FW 2.2 wants 100 - x for U: but not for F:.
  */
@@ -477,7 +487,7 @@ static int hako_send_pwm(struct hako_data *data, char op,
 {
 	int pct[HAKO_NUM_CHAN];
 	char cmd[24];
-	int i, ret;
+	int i;
 
 	for (i = 0; i < HAKO_NUM_CHAN; i++) {
 		pct[i] = DIV_ROUND_CLOSEST((int)row[i] * 100, 255);
@@ -488,10 +498,7 @@ static int hako_send_pwm(struct hako_data *data, char op,
 	/* wire order is row2,row3,row1 */
 	scnprintf(cmd, sizeof(cmd), "%c:%d,%d,%d\n", op, pct[1], pct[2], pct[0]);
 
-	ret = hako_transact(data, cmd);
-	if (ret == -ETIMEDOUT)
-		ret = hako_transact(data, cmd);
-	return ret;
+	return hako_transact(data, cmd);
 }
 
 /*
