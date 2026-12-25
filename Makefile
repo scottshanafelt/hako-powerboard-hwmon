@@ -8,6 +8,7 @@ PACKAGE_VERSION := $(shell awk -F= '/^PACKAGE_VERSION/{gsub(/"/,"",$$2); print $
 
 DESTDIR ?=
 UDEVDIR ?= $(DESTDIR)/etc/udev/rules.d
+UDEVLIB ?= $(DESTDIR)/usr/lib/udev
 
 DKMS_SRC := /usr/src/$(PACKAGE_NAME)-$(PACKAGE_VERSION)
 REPO_DIR := $(abspath .)
@@ -43,11 +44,13 @@ uninstall: dkms-uninstall uninstall-udev
 
 install-udev:
 	install -d $(UDEVDIR)
+	install -d $(UDEVLIB)
+	install -m 0755 udev/hako-powerboard-bind $(UDEVLIB)/hako-powerboard-bind
 	install -m 0644 udev/99-hako-powerboard.rules $(UDEVDIR)/99-hako-powerboard.rules
 	-udevadm control --reload
 
 uninstall-udev:
-	rm -f $(UDEVDIR)/99-hako-powerboard.rules
+	rm -f $(UDEVDIR)/99-hako-powerboard.rules $(UDEVLIB)/hako-powerboard-bind
 	-udevadm control --reload
 
 # Symlink /usr/src/<pkg>-<ver> at the current checkout so DKMS rebuilds

@@ -12,12 +12,11 @@
 # HakoFoundry will not be able to open the device. Install only after
 # committing to a kernel-driver-only setup.
 #
-# WARNING: the match is on Arduino Leonardo VID:PID. If you have a real
-# Arduino Leonardo on this host, hako_powerboard's probe will load, send
-# V:, fail to parse, and return -ENODEV — the device will fall back to
-# cdc_acm. /dev/ttyACM* on that Leonardo will appear with a brief delay.
+# A real Arduino Leonardo has the same IDs. The helper offers it to
+# hako_powerboard, which turns it down, and then gives it back to cdc_acm, so
+# its /dev/ttyACM* appears a few seconds late.
 
 ACTION=="bind", SUBSYSTEM=="usb", DRIVER=="cdc_acm", \
     ATTRS{idVendor}=="2341", ATTRS{idProduct}=="8036", \
     ATTR{bInterfaceNumber}=="01", \
-    RUN+="/bin/sh -c '/sbin/modprobe hako_powerboard; echo $kernel > /sys/bus/usb/drivers/cdc_acm/unbind; sleep 0.2; echo $kernel > /sys/bus/usb/drivers/hako_powerboard/bind'"
+    RUN+="/usr/lib/udev/hako-powerboard-bind $kernel"

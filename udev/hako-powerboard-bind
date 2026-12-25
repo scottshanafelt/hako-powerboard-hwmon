@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Run by 99-hako-powerboard.rules with the name of a data interface that cdc_acm
+# has just taken (such as 1-12:1.1). Hand it to hako_powerboard. If that turns
+# it down, the device is a real Arduino Leonardo: give it back to cdc_acm.
+
+intf=$1
+dev=${intf%%:*}
+drivers=/sys/bus/usb/drivers
+
+# Giving it back makes the rule run again, so remember this device. The number
+# changes on every plug-in, so another one in the same port is tried afresh.
+seen=/run/hako-powerboard/$dev.$(cat "/sys/bus/usb/devices/$dev/devnum")
+[ -e "$seen" ] && exit 0
+
+modprobe hako_powerboard
+echo "$intf" > "$drivers/cdc_acm/unbind"
+sleep 0.2
+[ -e "$drivers/hako_powerboard/$intf" ] && exit 0
+echo "$intf" > "$drivers/hako_powerboard/bind" && exit 0
+
+mkdir -p "${seen%/*}"
+: > "$seen"
+echo "${intf%.1}.0" > "$drivers/cdc_acm/bind"
